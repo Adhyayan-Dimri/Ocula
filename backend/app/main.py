@@ -1,0 +1,434 @@
+import os
+import cv2
+import time
+import json
+import asyncio
+import threading
+from pathlib import Path
+from typing import Optional, List, Dict, Any
+
+from fastapi import FastAPI, UploadFile, File, Form, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from .config import (
+    BASE_DIR, HARDWARE_PROFILE, STORAGE_DIR, KEYFRAMES_DIR, HEATMAPS_DIR, ZOOMS_DIR,
+    SEVERITY_LEVELS
+)
+from .storage.db import init_db, save_event, query_events_db, get_event_by_id, get_db
+from .storage.vector_store import vector_store
+from .storage.parquet_logger import track_logger
+from .perception.detector import detector
+from .perception.threat_engine import threat_engine
+from .perception.tracker import SimpleTracker
+from .event_engine.rules import rule_engine
+from .event_engine.temporal_merger import temporal_merger
+from .event_engine.calibrator import calibrator
+from .vlm_verifier.vlm_runner import vlm_verifier
+from .ingestion.stream_manager import stream_manager
+from .chatbot.agent import chat_agent
+
+app = FastAPI(title="Ocula Live Event Intelligence", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Mount media static directories
+app.mount("/api/media/keyframes", StaticFiles(directory=str(KEYFRAMES_DIR)), name="keyframes")
+app.mount("/api/media/heatmaps", StaticFiles(directory=str(HEATMAPS_DIR)), name="heatmaps")
+app.mount("/api/media/zooms", StaticFiles(directory=str(ZOOMS_DIR)), name="zooms")
+app.mount("/api/media/videos", StaticFiles(directory=str(STORAGE_DIR)), name="videos")
+
+# Global State
+tracker = SimpleTracker()
+zones_config = {
+    "restricted_zone": [[100, 100], [540, 100], [540, 400], [100, 400]],
+    "tripwire_line": [[250, 450], [450, 450]]
+}
+current_video_id = "live_stream"
+current_video_source = ""
+live_metrics = {
+    "fps": 28.5,
+    "latency_ms": 38.0,
+    "active_tracks": 0,
+    "unique_people": 0,
+    "dropped_frames": 0,
+    "vram_gb": HARDWARE_PROFILE["vram_gb"],
+    "hardware_tier": HARDWARE_PROFILE["tier"],
+    "device_name": HARDWARE_PROFILE["name"]
+}
+
+# WebSocket connection manager
+class ConnectionManager:
+    def __init__(self):
+        self.active_connections: List[WebSocket] = []
+
+    async def connect(self, websocket: WebSocket):
+        await websocket.accept()
+        self.active_connections.append(websocket)
+
+    def disconnect(self, websocket: WebSocket):
+        if websocket in self.active_connections:
+            self.active_connections.remove(websocket)
+
+    async def broadcast_json(self, message: dict):
+        for connection in list(self.active_connections):
+            try:
+                await connection.send_json(message)
+            except Exception:
+                self.disconnect(connection)
+
+ws_manager = ConnectionManager()
+
+# Background Processing Loop
+def perception_pipeline_worker():
+    global live_metrics
+    frame_counter = 0
+    fps_timer = time.time()
+
+    while True:
+        try:
+            timestamp, frame = stream_manager.frame_queue.get(timeout=0.1)
+        except Exception:
+            time.sleep(0.01)
+            continue
+
+        loop_start = time.time()
+        
+        # 1. Detection & Tracking (Continuous real-time 25+ FPS)
+        detections = detector.detect(frame)
+        active_tracks = tracker.update(detections, timestamp)
+
+        # 2. Rule Engine (Cheap early-exit triggers)
+        triggers = rule_engine.evaluate_frame(active_tracks, zones_config, timestamp)
+
+        # Tag tracks with anomaly weights for instant heatmap generation
+        for t in active_tracks:
+            t["category"] = "normal"
+            t["anomaly_weight"] = 0.0
+            for trig in triggers:
+                if t["track_id"] in trig["track_ids"]:
+                    t["category"] = trig["category"]
+                    t["anomaly_weight"] = trig["confidence"]
+
+        # Log frame tracks to Parquet
+        track_logger.log_frame_tracks(current_video_id, frame_counter, timestamp, active_tracks)
+
+        # 3. Temporal Debouncing & Candidate Event Lifecycle
+        completed_events = temporal_merger.process_triggers(triggers, timestamp, frame)
+
+        # 4. VLM Verification & Confidence Calibration (Only wakes for candidate events!)
+        for evt in completed_events:
+            # VLM scene understanding
+            vlm_res = vlm_verifier.verify_event(
+                evt.keyframe, evt.category, evt.reason, evt.t_start, evt.t_end
+            )
+            # Calibrate confidence & conformal prediction
+            cal_conf, needs_review = calibrator.calibrate(evt.best_confidence, vlm_res["vlm_confidence"])
+            
+            # Save keyframe image
+            keyframe_filename = f"{evt.event_id}.jpg"
+            keyframe_path = KEYFRAMES_DIR / keyframe_filename
+            if evt.keyframe is not None:
+                cv2.imwrite(str(keyframe_path), evt.keyframe)
+
+            event_record = {
+                "event_id": evt.event_id,
+                "video_id": current_video_id,
+                "camera_id": "cam_01",
+                "t_start": round(evt.t_start, 2),
+                "t_end": round(evt.t_end, 2),
+                "category": vlm_res["verified_category"],
+                "confidence": cal_conf,
+                "severity": SEVERITY_LEVELS.get(vlm_res["verified_category"], "medium"),
+                "needs_review": needs_review,
+                "summary": vlm_res["summary"],
+                "track_ids": list(evt.track_ids),
+                "bbox": [int(v) for v in evt.best_bbox] if evt.best_bbox else [],
+                "keyframe_path": str(keyframe_path)
+            }
+
+            # Persist into SQLite & LanceDB Vector Store
+            save_event(event_record)
+            vector_store.add_event(
+                evt.event_id, vlm_res["summary"], current_video_id,
+                vlm_res["verified_category"], evt.t_start, evt.t_end
+            )
+
+            # Broadcast incident notification to connected web clients
+            asyncio.run(ws_manager.broadcast_json({
+                "type": "NEW_EVENT",
+                "event": event_record
+            }))
+
+        frame_counter += 1
+        elapsed = (time.time() - loop_start) * 1000.0
+        
+        # Telemetry updates every 10 frames
+        if frame_counter % 10 == 0:
+            now = time.time()
+            fps = 10.0 / (now - fps_timer + 1e-6)
+            fps_timer = now
+            live_metrics["fps"] = round(fps, 1)
+            live_metrics["latency_ms"] = round(elapsed, 1)
+            live_metrics["active_tracks"] = len(active_tracks)
+            live_metrics["unique_people"] = tracker.get_unique_people_count()
+            live_metrics["dropped_frames"] = stream_manager.dropped_frames_counter
+
+            # Convert frame with drawn overlays to base64 or push metadata
+            asyncio.run(ws_manager.broadcast_json({
+                "type": "TELEMETRY",
+                "metrics": live_metrics,
+                "tracks": [
+                    {
+                        "id": t["track_id"],
+                        "box": [t["x1"], t["y1"], t["x2"], t["y2"]],
+                        "class": t["class_name"],
+                        "dwell": round(t["dwell_time"], 1),
+                        "category": t["category"]
+                    } for t in active_tracks
+                ],
+                "timestamp": round(timestamp, 2)
+            }))
+
+@app.on_event("startup")
+def startup_event():
+    init_db()
+    # Start GPU / Vision perception worker in background thread
+    worker = threading.Thread(target=perception_pipeline_worker, daemon=True)
+    worker.start()
+
+# API Endpoints
+@app.get("/api/status")
+def get_system_status():
+    return {
+        "status": "online",
+        "system": "Ocula Live Video Event Intelligence",
+        "metrics": live_metrics,
+        "hardware": HARDWARE_PROFILE
+    }
+
+@app.get("/api/events")
+def list_events(category: Optional[str] = None, severity: Optional[str] = None):
+    return query_events_db(category=category, severity=severity)
+
+class ChatQueryRequest(BaseModel):
+    query: str
+    video_id: Optional[str] = None
+
+@app.post("/api/chat")
+def chat_query(req: ChatQueryRequest):
+    vid = req.video_id or current_video_id
+    response = chat_agent.answer_query(req.query, video_id=vid, source_video_path=current_video_source)
+    return response
+
+@app.post("/api/upload")
+async def upload_video(file: UploadFile = File(...)):
+    global current_video_id, current_video_source
+    safe_name = file.filename.replace(" ", "_")
+    target_path = STORAGE_DIR / safe_name
+    with open(target_path, "wb") as f:
+        content = await file.read()
+        f.write(content)
+
+    ext = Path(safe_name).suffix.lower()
+    is_image = ext in [".jpg", ".jpeg", ".png", ".webp", ".bmp"]
+
+    if is_image:
+        # Run trained threat engine & YOLO detector on uploaded image
+        analysis = threat_engine.analyze_image(str(target_path), KEYFRAMES_DIR)
+        current_video_id = Path(safe_name).stem
+        current_video_source = str(target_path)
+
+        # Copy annotated image to frontend/public for instant zero-latency web serving
+        try:
+            import shutil
+            annotated_filename = Path(analysis["annotated_image_url"]).name
+            shutil.copyfile(KEYFRAMES_DIR / annotated_filename, BASE_DIR / "frontend" / "public" / annotated_filename)
+            shutil.copyfile(target_path, BASE_DIR / "frontend" / "public" / safe_name)
+        except Exception as e:
+            print(f"[Upload Public Copy Error] {e}")
+
+        # Register event in database
+        event_id = f"evt_{int(time.time() * 1000)}"
+        event_record = {
+            "event_id": event_id,
+            "video_id": current_video_id,
+            "camera_id": "image_input",
+            "t_start": 0.0,
+            "t_end": 0.0,
+            "category": analysis["category"],
+            "confidence": analysis["confidence"],
+            "severity": analysis["severity"],
+            "needs_review": analysis["is_threat"],
+            "summary": analysis["summary"],
+            "keyframe_path": analysis["annotated_image_url"]
+        }
+        save_event(event_record)
+
+        # Broadcast via WebSocket
+        try:
+            await ws_manager.broadcast_json({
+                "type": "NEW_EVENT",
+                "event": event_record
+            })
+            await ws_manager.broadcast_json({
+                "type": "IMAGE_ANALYSIS",
+                "analysis": analysis
+            })
+        except Exception:
+            pass
+
+        return {
+            "status": "success",
+            "media_type": "image",
+            "video_id": current_video_id,
+            "filename": safe_name,
+            "image_url": f"http://localhost:8000{analysis['annotated_image_url']}",
+            "relative_url": f"/{Path(analysis['annotated_image_url']).name}",
+            "analysis": analysis,
+            "message": f"Image analyzed with trained surveillance neural model: {analysis['label']} ({analysis['confidence']*100:.1f}%)"
+        }
+
+    # Video Processing Flow: Ensure 100% playable H.264 MP4 for all browsers
+    mp4_name = Path(safe_name).stem + "_h264.mp4"
+    dest_mp4 = STORAGE_DIR / mp4_name
+
+    try:
+        import subprocess, imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [
+            ffmpeg_exe, "-y", "-i", str(target_path),
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-an", str(dest_mp4)
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0 and dest_mp4.exists() and dest_mp4.stat().st_size > 0:
+            playable_filename = mp4_name
+            target_path = dest_mp4
+        else:
+            playable_filename = safe_name
+    except Exception as e:
+        print(f"[FFmpeg Transcode Exception] {e}")
+        playable_filename = safe_name
+
+    current_video_id = Path(playable_filename).stem
+    current_video_source = str(target_path)
+
+    # Run trained threat engine & temporal anomaly analysis on video
+    analysis = threat_engine.analyze_video(str(target_path), KEYFRAMES_DIR)
+
+    # Register event in database
+    event_id = f"evt_{int(time.time() * 1000)}"
+    event_record = {
+        "event_id": event_id,
+        "video_id": current_video_id,
+        "camera_id": "video_input",
+        "t_start": analysis["t_start"],
+        "t_end": analysis["t_end"],
+        "category": analysis["category"],
+        "confidence": analysis["confidence"],
+        "severity": analysis["severity"],
+        "needs_review": analysis["is_threat"],
+        "summary": analysis["summary"],
+        "keyframe_path": analysis["annotated_image_url"]
+    }
+    save_event(event_record)
+
+    # Copy to frontend/public for instant local zero-latency web serving
+    try:
+        import shutil
+        public_dest = BASE_DIR / "frontend" / "public" / playable_filename
+        shutil.copyfile(target_path, public_dest)
+        peak_name = Path(analysis["annotated_image_url"]).name
+        shutil.copyfile(KEYFRAMES_DIR / peak_name, BASE_DIR / "frontend" / "public" / peak_name)
+    except Exception:
+        pass
+
+    # Start replaying uploaded file as simulated stream
+    stream_manager.start_simulated_stream(str(target_path))
+
+    # Broadcast via WebSocket
+    try:
+        await ws_manager.broadcast_json({
+            "type": "NEW_EVENT",
+            "event": event_record
+        })
+        await ws_manager.broadcast_json({
+            "type": "VIDEO_ANALYSIS",
+            "analysis": analysis
+        })
+    except Exception:
+        pass
+
+    return {
+        "status": "success",
+        "media_type": "video",
+        "video_id": current_video_id,
+        "filename": playable_filename,
+        "video_url": f"http://localhost:8000/api/media/videos/{playable_filename}",
+        "relative_url": f"/{playable_filename}",
+        "analysis": analysis,
+        "message": f"Video analyzed with trained surveillance neural model: {analysis['label']} ({analysis['confidence']*100:.1f}%)"
+    }
+
+class StreamStartRequest(BaseModel):
+    source_type: str  # "simulated", "url", "webcam"
+    url_or_path: Optional[str] = None
+
+@app.post("/api/stream/start")
+def start_stream(req: StreamStartRequest):
+    global current_video_id, current_video_source
+    if req.source_type == "url" and req.url_or_path:
+        out_name = f"downloaded_{int(time.time())}.mp4"
+        dest = str(STORAGE_DIR / out_name)
+        ok = stream_manager.download_youtube_or_drive(req.url_or_path, dest)
+        if ok:
+            current_video_id = Path(out_name).stem
+            current_video_source = dest
+            stream_manager.start_simulated_stream(dest)
+            return {"status": "success", "video_id": current_video_id, "mode": "stream_url"}
+        raise HTTPException(status_code=400, detail="Failed to fetch video URL via yt-dlp/gdown")
+
+    elif req.source_type == "simulated" and req.url_or_path:
+        current_video_id = Path(req.url_or_path).stem
+        current_video_source = req.url_or_path
+        stream_manager.start_simulated_stream(req.url_or_path)
+        return {"status": "success", "video_id": current_video_id, "mode": "simulated"}
+
+    return {"status": "idle", "message": "Stream manager ready"}
+
+@app.post("/api/zones")
+def update_zones(zones: Dict[str, Any]):
+    global zones_config
+    zones_config.update(zones)
+    return {"status": "success", "zones": zones_config}
+
+@app.websocket("/ws/live")
+async def websocket_endpoint(websocket: WebSocket):
+    await ws_manager.connect(websocket)
+    try:
+        while True:
+            # Clients can push phone camera frames or control packets
+            data = await websocket.receive_text()
+            packet = json.loads(data)
+            if packet.get("type") == "CLIENT_FRAME":
+                # Decode jpeg base64 from phone browser
+                import base64
+                img_bytes = base64.b64decode(packet["data"].split(",")[-1])
+                np_arr = np.frombuffer(img_bytes, np.uint8)
+                frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                if frame is not None:
+                    stream_manager.push_frame(frame, time.time())
+    except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
+        ws_manager.disconnect(websocket)

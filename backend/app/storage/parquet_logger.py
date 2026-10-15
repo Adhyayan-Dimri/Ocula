@@ -1,0 +1,50 @@
+import os
+from pathlib import Path
+from typing import List, Dict, Any
+import pandas as pd
+from ..config import PARQUET_DIR
+
+class TrackLogger:
+    def __init__(self):
+        self.buffer: List[Dict[str, Any]] = []
+
+    def log_frame_tracks(self, video_id: str, frame_idx: int, timestamp: float, tracks: List[Dict[str, Any]]):
+        """
+        tracks: list of dicts with track_id, x1, y1, x2, y2, class_name, confidence, anomaly_weight, category
+        """
+        for t in tracks:
+            self.buffer.append({
+                "video_id": video_id,
+                "frame_idx": frame_idx,
+                "timestamp": timestamp,
+                "track_id": t["track_id"],
+                "x1": float(t["x1"]),
+                "y1": float(t["y1"]),
+                "x2": float(t["x2"]),
+                "y2": float(t["y2"]),
+                "class_name": t.get("class_name", "person"),
+                "confidence": float(t.get("confidence", 0.9)),
+                "anomaly_weight": float(t.get("anomaly_weight", 0.0)),
+                "category": t.get("category", "normal")
+            })
+
+    def flush(self, video_id: str):
+        if not self.buffer:
+            return None
+        df = pd.DataFrame(self.buffer)
+        parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
+        df.to_parquet(str(parquet_path), index=False)
+        self.buffer.clear()
+        return str(parquet_path)
+
+    def get_tracks_dataframe(self, video_id: str) -> pd.DataFrame:
+        parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
+        if parquet_path.exists():
+            return pd.read_parquet(str(parquet_path))
+        # If still in buffer
+        if self.buffer:
+            df = pd.DataFrame(self.buffer)
+            return df[df["video_id"] == video_id]
+        return pd.DataFrame()
+
+track_logger = TrackLogger()

@@ -1,0 +1,44 @@
+# Operating System
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Python virtual environments & bytecode
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Node.js & frontend builds
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/public/*converted*
+frontend/public/scvd_*
+frontend/public/*_peak.jpg
+frontend/public/*_h264.mp4
+
+# Large surveillance datasets (excluded from Git - 7.1GB)
+dataset/
+*.zip
+*.tar.gz
+*.rar
+
+# Runtime generated data, uploaded clips, and transient databases
+storage_data/**
+!storage_data/
+!storage_data/demo_surveillance.mp4
+backend/storage/
+*.log
+
+# CRITICAL: Preserve trained neural threat classifier and YOLO models
+!backend/app/perception/threat_classifier.pt
+!backend/app/perception/threat_classes.json
+!yolo11n.pt

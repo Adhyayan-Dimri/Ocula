@@ -1,0 +1,24 @@
+{
+  "classes": [
+    "normal",
+    "violence_fighting",
+    "weaponized",
+    "property_crime",
+    "hazard"
+  ],
+  "best_val_acc": 0.8731884057971014,
+  "taxonomy_labels": {
+    "normal": "Normal Surveillance Activity",
+    "violence_fighting": "Physical Violence / Fighting / Assault",
+    "weaponized": "Weaponized / Armed Threat",
+    "property_crime": "Property Crime / Burglary / Intrusion",
+    "hazard": "Severe Hazard / Fire / Accident"
+  },
+  "severities": {
+    "normal": "low",
+    "violence_fighting": "critical",
+    "weaponized": "critical",
+    "property_crime": "high",
+    "hazard": "high"
+  }
+}
