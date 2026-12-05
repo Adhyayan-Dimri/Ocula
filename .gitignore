@@ -45,3 +45,10 @@ backend/storage/
 !backend/app/perception/threat_yolo.pt
 !backend/app/perception/mil_anomaly_head.pt
 !yolo11n.pt
+
+# Presentation & report artifacts (kept locally only)
+Ocula_Project_Presentation.pptx
+VigilAI_Project_Report.pdf
+generate_presentation.py
+frontend/public/Ocula_Project_Presentation.pptx
+frontend/public/presentation.html
