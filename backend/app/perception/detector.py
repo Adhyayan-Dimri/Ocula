@@ -1,76 +1,152 @@
+import os
+os.environ.setdefault("YOLO_CONFIG_DIR", "/tmp/Ultralytics")
+
+from pathlib import Path
+from typing import List, Dict, Any
 import cv2
 import numpy as np
-from typing import List, Dict, Any, Tuple
 from ..config import HARDWARE_PROFILE
+
+CURRENT_DIR = Path(__file__).resolve().parent
+BASE_DIR = CURRENT_DIR.parent.parent.parent
+THREAT_YOLO_PATH = CURRENT_DIR / "threat_yolo.pt"
+COCO_YOLO_PATH = BASE_DIR / "yolo11n.pt"
+
 
 class ObjectDetector:
     def __init__(self):
         self.device = HARDWARE_PROFILE["device"]
         self.yolo_model = None
+        self.threat_model = None
+        self._threat_mtime = 0.0
         self._init_model()
 
     def _init_model(self):
         try:
             from ultralytics import YOLO
-            # Lightweight nano model for instant real-time frames
-            self.yolo_model = YOLO("yolo11n.pt")
-            print("[Perception] YOLO11 nano model loaded successfully.")
+            coco_src = str(COCO_YOLO_PATH) if COCO_YOLO_PATH.exists() else "yolo11n.pt"
+            self.yolo_model = YOLO(coco_src)
+            print(f"[Perception] COCO YOLO11n loaded from {coco_src}.")
         except Exception as e:
-            print(f"[Perception Notice] Ultralytics YOLO not initialized ({e}). Using optimized vision fallback.")
+            print(f"[Perception Notice] Ultralytics COCO YOLO not initialized ({e}). Using OpenCV fallback.")
             self.yolo_model = None
+
+        self._maybe_load_threat_model()
+
+    def _maybe_load_threat_model(self):
+        if not THREAT_YOLO_PATH.exists():
+            return
+        try:
+            mtime = THREAT_YOLO_PATH.stat().st_mtime
+            if self.threat_model is not None and mtime <= self._threat_mtime:
+                return
+            from ultralytics import YOLO
+            self.threat_model = YOLO(str(THREAT_YOLO_PATH))
+            self._threat_mtime = mtime
+            print(f"[Perception] Custom Threat YOLO loaded from {THREAT_YOLO_PATH}.")
+        except Exception as e:
+            print(f"[Perception Warning] Could not load threat_yolo.pt: {e}")
 
     def detect(self, frame: np.ndarray) -> List[Dict[str, Any]]:
         """
-        Returns list of detections: [ {"x1", "y1", "x2", "y2", "conf", "class_id", "class_name"} ]
+        Returns detections with both pixel and normalized [0..1] coordinates:
+        [ {"x1", "y1", "x2", "y2", "nx1", "ny1", "nx2", "ny2", "conf", "class_id", "class_name", "is_threat_obj"} ]
         """
-        h, w = frame.shape[:2]
-        detections = []
+        if frame is None or frame.size == 0:
+            return []
 
+        self._maybe_load_threat_model()
+        h, w = frame.shape[:2]
+        detections: List[Dict[str, Any]] = []
+
+        def append_box(x1: float, y1: float, x2: float, y2: float, conf: float, cls_id: int, cls_name: str, is_threat_obj: bool):
+            cx1 = float(max(0.0, min(x1, w)))
+            cy1 = float(max(0.0, min(y1, h)))
+            cx2 = float(max(0.0, min(x2, w)))
+            cy2 = float(max(0.0, min(y2, h)))
+            if cx2 - cx1 < 2.0 or cy2 - cy1 < 2.0:
+                return
+            detections.append({
+                "x1": cx1,
+                "y1": cy1,
+                "x2": cx2,
+                "y2": cy2,
+                "nx1": round(cx1 / max(1, w), 5),
+                "ny1": round(cy1 / max(1, h), 5),
+                "nx2": round(cx2 / max(1, w), 5),
+                "ny2": round(cy2 / max(1, h), 5),
+                "conf": float(conf),
+                "class_id": int(cls_id),
+                "class_name": cls_name,
+                "is_threat_obj": is_threat_obj,
+            })
+
+        # 2. General COCO surveillance objects: person + bags/vehicles
+        has_person = False
+        frame_area = float(max(1, w * h))
         if self.yolo_model is not None:
             try:
-                results = self.yolo_model(frame, verbose=False, conf=0.35, classes=[0, 24, 26, 28]) # person, backpack, handbag, suitcase
+                results = self.yolo_model(frame, verbose=False, conf=0.25, classes=[0, 2, 3, 5, 7, 24, 26, 28])
                 for r in results:
-                    boxes = r.boxes
-                    for box in boxes:
+                    for box in r.boxes:
                         coords = box.xyxy[0].cpu().numpy()
                         conf = float(box.conf[0].cpu().numpy())
                         cls_id = int(box.cls[0].cpu().numpy())
                         cls_name = r.names[cls_id]
-                        detections.append({
-                            "x1": float(coords[0]),
-                            "y1": float(coords[1]),
-                            "x2": float(coords[2]),
-                            "y2": float(coords[3]),
-                            "conf": conf,
-                            "class_id": cls_id,
-                            "class_name": cls_name
-                        })
-                return detections
+                        if cls_id != 0 and conf < 0.35:
+                            continue
+                        if cls_id == 0:
+                            bw = max(0.0, float(coords[2] - coords[0]))
+                            bh = max(0.0, float(coords[3] - coords[1]))
+                            area_frac = (bw * bh) / frame_area
+                            # Drop tiny low-confidence sliver/corner ghosts while keeping larger prone subjects
+                            if conf < 0.45 and (area_frac < 0.008 or bh < 24.0):
+                                continue
+                            has_person = True
+                        append_box(coords[0], coords[1], coords[2], coords[3], conf, cls_id, cls_name, False)
             except Exception as e:
                 print(f"[Detector Error] {e}")
 
-        # High-performance lightweight OpenCV fallback: Color + contour thresholding for rapid demo
-        # Detects moving / salient entities in the frame
+        # 1. Custom threat objects: pistol, knife, fire, smoke (with strict confidence & geometry guardrails)
+        if self.threat_model is not None:
+            try:
+                t_results = self.threat_model(frame, verbose=False, conf=0.45)
+                min_conf_map = {"pistol": 0.55, "knife": 0.55, "fire": 0.48, "smoke": 0.48}
+                for r in t_results:
+                    for box in r.boxes:
+                        coords = box.xyxy[0].cpu().numpy()
+                        conf = float(box.conf[0].cpu().numpy())
+                        cls_id = int(box.cls[0].cpu().numpy())
+                        cls_name = r.names[cls_id]
+                        if conf < min_conf_map.get(cls_name, 0.52):
+                            continue
+                        nw = max(0.0, (float(coords[2]) - float(coords[0])) / max(1, w))
+                        nh = max(0.0, (float(coords[3]) - float(coords[1])) / max(1, h))
+                        if cls_name in ("pistol", "knife"):
+                            # Reject wall-sized false boxes (tighter when people are in scene) and tall skinny strips
+                            max_area = 0.25 if has_person else 0.55
+                            if (nw * nh) > max_area and conf < 0.85:
+                                continue
+                            if (nh > 0.52 and nw < 0.24) or (nh / max(nw, 1e-4) > 4.2 and conf < 0.80):
+                                continue
+                        append_box(coords[0], coords[1], coords[2], coords[3], conf, cls_id, cls_name, True)
+            except Exception as e:
+                print(f"[Threat Detector Error] {e}")
+
+        if self.yolo_model is not None:
+            return detections
+
+        # Lightweight OpenCV contour fallback if ultralytics unavailable
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         blurred = cv2.GaussianBlur(gray, (21, 21), 0)
         thresh = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 11, 2)
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
         for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if area > 1200: # Filter small noise
+            if cv2.contourArea(cnt) > 1200:
                 x, y, bw, bh = cv2.boundingRect(cnt)
-                # Keep reasonable aspect ratio boxes
-                detections.append({
-                    "x1": float(x),
-                    "y1": float(y),
-                    "x2": float(x + bw),
-                    "y2": float(y + bh),
-                    "conf": 0.85,
-                    "class_id": 0,
-                    "class_name": "person"
-                })
+                append_box(x, y, x + bw, y + bh, 0.85, 0, "person", False)
 
-        return detections[:15]  # Cap max boxes to prevent overload
+        return detections[:15]
+
 
 detector = ObjectDetector()

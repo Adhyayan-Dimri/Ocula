@@ -30,19 +30,37 @@ class SimpleTracker:
         assigned_det = set()
         assigned_track = set()
 
-        # Match existing tracks with detections via IoU
+        # Match existing tracks with detections (same class via IoU, then close-centroid fallback)
         for track_id, t_info in self.tracks.items():
-            best_iou = 0.0
+            best_score = -1.0
             best_det_idx = -1
+            t_box = t_info["bbox"]
+            t_cx = (t_box[0] + t_box[2]) * 0.5
+            t_cy = (t_box[1] + t_box[3]) * 0.5
+            t_diag = max(40.0, float(np.hypot(t_box[2] - t_box[0], t_box[3] - t_box[1])))
+            t_cls = t_info.get("class_name", "person")
+
             for d_idx, box in enumerate(det_boxes):
                 if d_idx in assigned_det:
                     continue
-                iou = self._compute_iou(t_info["bbox"], box)
-                if iou > best_iou:
-                    best_iou = iou
+                if detections[d_idx].get("class_name", "person") != t_cls:
+                    continue
+                iou = self._compute_iou(t_box, box)
+                if iou >= self.iou_threshold:
+                    score = 1.0 + iou
+                else:
+                    d_cx = (box[0] + box[2]) * 0.5
+                    d_cy = (box[1] + box[3]) * 0.5
+                    dist = float(np.hypot(d_cx - t_cx, d_cy - t_cy))
+                    if dist <= t_diag * 1.1:
+                        score = 0.5 * (1.0 - dist / (t_diag * 1.1))
+                    else:
+                        continue
+                if score > best_score:
+                    best_score = score
                     best_det_idx = d_idx
 
-            if best_iou >= self.iou_threshold and best_det_idx >= 0:
+            if best_det_idx >= 0:
                 # Update matched track
                 matched_box = det_boxes[best_det_idx]
                 t_info["bbox"] = matched_box
@@ -80,6 +98,7 @@ class SimpleTracker:
                 foot_point = ((box[0] + box[2]) / 2, box[3])
                 self.tracks[new_id] = {
                     "bbox": box,
+                    "class_name": det.get("class_name", "person"),
                     "lost": 0,
                     "first_seen": timestamp,
                     "last_seen": timestamp,

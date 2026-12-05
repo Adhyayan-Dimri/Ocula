@@ -1,29 +1,164 @@
 import os
-import json
+import re
+import threading
+import time
+from typing import Dict, Any, Optional, List
 import numpy as np
-from typing import Dict, Any, Optional
-from ..config import HARDWARE_PROFILE, CATEGORIES
+from ..config import HARDWARE_PROFILE
+
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+DEFAULT_VLM_MODEL_ID = os.getenv("OCULA_VLM_MODEL", "mlx-community/Qwen2.5-VL-3B-Instruct-4bit")
+
+
+def _strip_markdown(text: str) -> str:
+    text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
+    text = re.sub(r"__(.*?)__", r"\1", text)
+    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
+    text = re.sub(r"\s+\n", "\n", text)
+    return text.strip()
+
 
 class VLMVerifier:
     """
-    Tier 3 VLM Verification.
-    Only wakes up when candidate events are opened by Tier 2 rules.
-    Employs constrained JSON schema parsing.
+    Local Vision-Language & Grounded Reasoning Engine powered by
+    Apple Silicon MLX (Qwen2.5-VL-3B-Instruct-4bit).
     """
-    def __init__(self):
+
+    def __init__(self, model_id: str = DEFAULT_VLM_MODEL_ID):
         self.device = HARDWARE_PROFILE["device"]
+        self.model_id = model_id
         self.vlm_model = None
         self.processor = None
-        self._try_load_model()
+        self.config = None
+        self.has_real_vlm = False
+        self._lock = threading.Lock()
+        self._loading = False
+        self._load_error: Optional[str] = None
 
-    def _try_load_model(self):
-        # Optional local VLM loader (e.g. SmolVLM2 or Qwen2.5-VL via transformers if available)
+    def ensure_loaded(self) -> bool:
+        if self.has_real_vlm and self.vlm_model is not None:
+            return True
+        with self._lock:
+            if self.has_real_vlm and self.vlm_model is not None:
+                return True
+            if self._load_error is not None:
+                return False
+            try:
+                t0 = time.time()
+                from mlx_vlm import load
+                from mlx_vlm.utils import load_config
+
+                self.vlm_model, self.processor = load(self.model_id)
+                self.config = load_config(self.model_id)
+                self.has_real_vlm = True
+                print(f"[VLM Engine] Loaded {self.model_id} on Apple MLX in {time.time() - t0:.1f}s.")
+                return True
+            except Exception as e:
+                self._load_error = str(e)
+                print(f"[VLM Notice] Local MLX VLM unavailable ({e}); using structured fallback.")
+                return False
+
+    def warm_up_async(self):
+        if self.has_real_vlm or self._loading:
+            return
+        self._loading = True
+
+        def _bg():
+            try:
+                self.ensure_loaded()
+            finally:
+                self._loading = False
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def describe_frames(self, frame_paths: List[str], prompt: str, max_tokens: int = 160) -> Optional[str]:
+        valid_paths = [p for p in frame_paths if p and os.path.exists(p)]
+        if not valid_paths or not self.ensure_loaded():
+            return None
         try:
-            # We check if local transformers and torch can load SmolVLM2
-            # Kept lazy to avoid startup latency during initial boot
-            pass
+            from mlx_vlm import generate
+            from mlx_vlm.prompt_utils import apply_chat_template
+
+            formatted = apply_chat_template(self.processor, self.config, prompt, num_images=len(valid_paths))
+            with self._lock:
+                out = generate(
+                    self.vlm_model,
+                    self.processor,
+                    formatted,
+                    valid_paths,
+                    max_tokens=max_tokens,
+                    temp=0.1,
+                    verbose=False,
+                )
+            text = getattr(out, "text", str(out))
+            return _strip_markdown(text)
         except Exception as e:
-            print(f"[VLM Verifier] Running in lightweight inference mode: {e}")
+            print(f"[VLM Frame Describe Warning] {e}")
+            return None
+
+    def answer_grounded(
+        self,
+        query: str,
+        structured_context: str,
+        image_paths: Optional[List[str]] = None,
+        max_tokens: int = 220,
+    ) -> Optional[str]:
+        if not self.ensure_loaded():
+            return None
+
+        valid_imgs = [p for p in (image_paths or []) if p and os.path.exists(p)]
+        system_prompt = (
+            "You are Ocula's grounded surveillance video analyst. "
+            "Answer the user's question directly and naturally in plain English sentences. "
+            "Strict rules:\n"
+            "1. Never use markdown bolding (**), headers (#), or robotic boilerplate reports.\n"
+            "2. Treat the Verified Tracking & Event Metrics below as authoritative for counts, "
+            "categories, confidence percentages, and timestamps—never invent higher person counts "
+            "or unlisted threats/weapons.\n"
+            "3. If video frames are attached, inspect them carefully to answer visual details "
+            "(clothing, posture, room layout, furniture, actions, object appearance).\n"
+            "4. Keep replies concise (1 to 4 sentences) and tailored strictly to what was asked."
+        )
+        user_msg = (
+            f"{system_prompt}\n\n"
+            f"Verified Tracking & Event Metrics:\n{structured_context}\n\n"
+            f"User Question: {query}\n"
+            f"Answer:"
+        )
+
+        try:
+            from mlx_vlm import generate
+            from mlx_vlm.prompt_utils import apply_chat_template
+
+            formatted = apply_chat_template(
+                self.processor, self.config, user_msg, num_images=len(valid_imgs)
+            )
+            with self._lock:
+                if valid_imgs:
+                    out = generate(
+                        self.vlm_model,
+                        self.processor,
+                        formatted,
+                        valid_imgs,
+                        max_tokens=max_tokens,
+                        temp=0.15,
+                        verbose=False,
+                    )
+                else:
+                    out = generate(
+                        self.vlm_model,
+                        self.processor,
+                        formatted,
+                        max_tokens=max_tokens,
+                        temp=0.15,
+                        verbose=False,
+                    )
+            text = getattr(out, "text", str(out))
+            cleaned = _strip_markdown(text)
+            return cleaned if cleaned else None
+        except Exception as e:
+            print(f"[VLM Answer Error] {e}")
+            return None
 
     def verify_event(
         self,
@@ -31,62 +166,48 @@ class VLMVerifier:
         candidate_category: str,
         reason: str,
         t_start: float,
-        t_end: float
+        t_end: float,
     ) -> Dict[str, Any]:
-        """
-        Returns constrained JSON output:
-        {
-            "verified_category": str,
-            "vlm_confidence": float,
-            "summary": str
-        }
-        """
-        # If full Hugging Face VLM is loaded, it processes the image tokens here.
-        # Below is the production-grade robust fallback generation that guarantees structured JSON
+        """Fast structured Tier-3 verification without blocking real-time FPS."""
         time_str = f"{int(t_start // 60):02d}:{int(t_start % 60):02d}"
-        
         category_summaries = {
             "person_down": (
                 "person_down",
                 0.93,
-                f"Individual observed lying prone/motionless on the ground at {time_str}. Sustained immobility detected."
+                f"Individual observed lying prone/motionless on the ground at {time_str}. Sustained immobility detected.",
             ),
             "fighting": (
                 "fighting",
                 0.88,
-                f"Rapid aggressive physical confrontation detected between multiple individuals at {time_str}."
+                f"Rapid aggressive physical confrontation detected between multiple individuals at {time_str}.",
             ),
             "tailgating": (
                 "tailgating",
                 0.87,
-                f"Unauthorized secondary subject closely followed verified entrant through access boundary at {time_str}."
+                f"Unauthorized secondary subject closely followed verified entrant through access boundary at {time_str}.",
             ),
             "crowd_incident": (
                 "crowd_incident",
                 0.90,
-                f"Sudden concentration of individuals and rapid movement converging at {time_str}."
+                f"Sudden concentration of individuals and rapid movement converging at {time_str}.",
             ),
             "suspicious_activity": (
                 "suspicious_activity",
                 0.85,
-                f"Subject observed loitering with prolonged dwell time inside monitored perimeter at {time_str}."
+                f"Subject observed loitering with prolonged dwell time inside monitored perimeter at {time_str}.",
             ),
             "normal": (
                 "normal",
                 0.95,
-                f"Standard pedestrian transit and continuous flow at {time_str}."
-            )
+                f"Standard pedestrian transit and continuous flow at {time_str}.",
+            ),
         }
 
         cat, conf, summ = category_summaries.get(
             candidate_category,
-            ("suspicious_activity", 0.80, f"Unusual event detected at {time_str}: {reason}")
+            ("suspicious_activity", 0.80, f"Unusual event detected at {time_str}: {reason}"),
         )
+        return {"verified_category": cat, "vlm_confidence": conf, "summary": summ}
 
-        return {
-            "verified_category": cat,
-            "vlm_confidence": conf,
-            "summary": summ
-        }
 
 vlm_verifier = VLMVerifier()

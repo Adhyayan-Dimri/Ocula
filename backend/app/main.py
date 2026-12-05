@@ -1,4 +1,5 @@
 import os
+import re
 import cv2
 import time
 import json
@@ -7,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, UploadFile, File, Form, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Header, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -15,9 +16,13 @@ from pydantic import BaseModel
 
 from .config import (
     BASE_DIR, HARDWARE_PROFILE, STORAGE_DIR, KEYFRAMES_DIR, HEATMAPS_DIR, ZOOMS_DIR,
-    SEVERITY_LEVELS
+    PARQUET_DIR, SEVERITY_LEVELS
 )
-from .storage.db import init_db, save_event, query_events_db, get_event_by_id, get_db
+from .storage.db import (
+    init_db, save_event, query_events_db, get_event_by_id, delete_events_for_video, get_db,
+    create_user, authenticate_user, get_user_by_token, revoke_token,
+    upsert_user_session, list_user_sessions, delete_user_session,
+)
 from .storage.vector_store import vector_store
 from .storage.parquet_logger import track_logger
 from .perception.detector import detector
@@ -106,23 +111,38 @@ def perception_pipeline_worker():
         detections = detector.detect(frame)
         active_tracks = tracker.update(detections, timestamp)
 
-        # 2. Rule Engine (Cheap early-exit triggers)
-        triggers = rule_engine.evaluate_frame(active_tracks, zones_config, timestamp)
+        is_preanalyzed_replay = (
+            stream_manager.source_type == "simulated_file"
+            and (PARQUET_DIR / f"{current_video_id}_tracks.parquet").exists()
+        )
+
+        # 2. Rule Engine (Skip on looping replay of an already-analyzed upload)
+        triggers = [] if is_preanalyzed_replay else rule_engine.evaluate_frame(active_tracks, zones_config, timestamp)
 
         # Tag tracks with anomaly weights for instant heatmap generation
+        fh, fw = frame.shape[:2]
         for t in active_tracks:
-            t["category"] = "normal"
-            t["anomaly_weight"] = 0.0
+            cls_n = t.get("class_name", "person")
+            if cls_n in ("pistol", "knife"):
+                t["category"] = "weaponized"
+                t["anomaly_weight"] = t.get("confidence", 0.9)
+            elif cls_n in ("fire", "smoke"):
+                t["category"] = "hazard"
+                t["anomaly_weight"] = t.get("confidence", 0.9)
+            else:
+                t["category"] = "normal"
+                t["anomaly_weight"] = 0.0
             for trig in triggers:
                 if t["track_id"] in trig["track_ids"]:
                     t["category"] = trig["category"]
                     t["anomaly_weight"] = trig["confidence"]
 
-        # Log frame tracks to Parquet
-        track_logger.log_frame_tracks(current_video_id, frame_counter, timestamp, active_tracks)
+        # Log frame tracks to Parquet only for live / non-preanalyzed feeds
+        if not is_preanalyzed_replay:
+            track_logger.log_frame_tracks(current_video_id, frame_counter, timestamp, active_tracks)
 
         # 3. Temporal Debouncing & Candidate Event Lifecycle
-        completed_events = temporal_merger.process_triggers(triggers, timestamp, frame)
+        completed_events = [] if is_preanalyzed_replay else temporal_merger.process_triggers(triggers, timestamp, frame)
 
         # 4. VLM Verification & Confidence Calibration (Only wakes for candidate events!)
         for evt in completed_events:
@@ -182,17 +202,27 @@ def perception_pipeline_worker():
             live_metrics["unique_people"] = tracker.get_unique_people_count()
             live_metrics["dropped_frames"] = stream_manager.dropped_frames_counter
 
-            # Convert frame with drawn overlays to base64 or push metadata
+            # Push normalized telemetry & bounding boxes for pixel-aligned portal rendering
             asyncio.run(ws_manager.broadcast_json({
                 "type": "TELEMETRY",
                 "metrics": live_metrics,
+                "frame_w": fw,
+                "frame_h": fh,
                 "tracks": [
                     {
                         "id": t["track_id"],
                         "box": [t["x1"], t["y1"], t["x2"], t["y2"]],
+                        "nbox": [
+                            round(max(0.0, min(1.0, t["x1"] / max(1, fw))), 5),
+                            round(max(0.0, min(1.0, t["y1"] / max(1, fh))), 5),
+                            round(max(0.0, min(1.0, t["x2"] / max(1, fw))), 5),
+                            round(max(0.0, min(1.0, t["y2"] / max(1, fh))), 5),
+                        ],
                         "class": t["class_name"],
+                        "conf": round(float(t.get("confidence", 0.9)), 3),
                         "dwell": round(t["dwell_time"], 1),
-                        "category": t["category"]
+                        "category": t["category"],
+                        "is_incident_actor": t["category"] != "normal",
                     } for t in active_tracks
                 ],
                 "timestamp": round(timestamp, 2)
@@ -201,6 +231,8 @@ def perception_pipeline_worker():
 @app.on_event("startup")
 def startup_event():
     init_db()
+    vector_store.sync_from_sqlite(query_events_db(limit=100))
+    vlm_verifier.warm_up_async()
     # Start GPU / Vision perception worker in background thread
     worker = threading.Thread(target=perception_pipeline_worker, daemon=True)
     worker.start()
@@ -212,12 +244,109 @@ def get_system_status():
         "status": "online",
         "system": "Ocula Live Video Event Intelligence",
         "metrics": live_metrics,
-        "hardware": HARDWARE_PROFILE
+        "hardware": HARDWARE_PROFILE,
+        "model_engine": "Qwen2.5-VL-3B" if vlm_verifier.has_real_vlm else "YOLO11 + MobileNetV3",
     }
 
 @app.get("/api/events")
 def list_events(category: Optional[str] = None, severity: Optional[str] = None):
     return query_events_db(category=category, severity=severity)
+
+
+def _extract_bearer_token(authorization: Optional[str]) -> str:
+    if not authorization:
+        return ""
+    if authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return authorization.strip()
+
+
+class RegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+class UserSessionUpsertRequest(BaseModel):
+    session: Dict[str, Any]
+
+
+@app.post("/api/auth/register")
+def register_account(req: RegisterRequest):
+    try:
+        user_data = create_user(req.name, req.email, req.password)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {
+        "status": "success",
+        "user": {
+            "user_id": user_data["user_id"],
+            "name": user_data["name"],
+            "email": user_data["email"],
+        },
+        "token": user_data["token"],
+        "sessions": [],
+    }
+
+
+@app.post("/api/auth/login")
+def login_account(req: LoginRequest):
+    user_data = authenticate_user(req.email, req.password)
+    if not user_data:
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    sessions = list_user_sessions(user_data["user_id"])
+    return {
+        "status": "success",
+        "user": {
+            "user_id": user_data["user_id"],
+            "name": user_data["name"],
+            "email": user_data["email"],
+        },
+        "token": user_data["token"],
+        "sessions": sessions,
+    }
+
+
+@app.post("/api/auth/logout")
+def logout_account(authorization: Optional[str] = Header(None)):
+    token = _extract_bearer_token(authorization)
+    revoke_token(token)
+    return {"status": "success"}
+
+
+@app.get("/api/auth/me")
+def get_current_account(authorization: Optional[str] = Header(None)):
+    token = _extract_bearer_token(authorization)
+    user = get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    sessions = list_user_sessions(user["user_id"])
+    return {"status": "success", "user": user, "sessions": sessions}
+
+
+@app.put("/api/user/sessions")
+def save_user_session(req: UserSessionUpsertRequest, authorization: Optional[str] = Header(None)):
+    token = _extract_bearer_token(authorization)
+    user = get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    upsert_user_session(user["user_id"], req.session)
+    return {"status": "success"}
+
+
+@app.delete("/api/user/sessions/{session_id}")
+def remove_user_session(session_id: str, authorization: Optional[str] = Header(None)):
+    token = _extract_bearer_token(authorization)
+    user = get_user_by_token(token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+    delete_user_session(user["user_id"], session_id)
+    return {"status": "success"}
 
 class ChatQueryRequest(BaseModel):
     query: str
@@ -225,14 +354,32 @@ class ChatQueryRequest(BaseModel):
 
 @app.post("/api/chat")
 def chat_query(req: ChatQueryRequest):
-    vid = req.video_id or current_video_id
-    response = chat_agent.answer_query(req.query, video_id=vid, source_video_path=current_video_source)
+    vid = req.video_id
+    if not vid or vid.startswith("sess_") or vid in ("default_stream", "live_stream"):
+        vid = current_video_id
+    src_path = current_video_source
+    if vid and (not src_path or Path(src_path).stem != vid):
+        found_src = None
+        for ext in (".mp4", ".avi", ".mov", ".mkv", ".webm", ".jpg", ".jpeg", ".png", ".webp"):
+            cand = STORAGE_DIR / f"{vid}{ext}"
+            if cand.exists():
+                found_src = str(cand)
+                break
+        if not found_src:
+            cand_pk = KEYFRAMES_DIR / f"{vid}_peak.jpg"
+            if cand_pk.exists():
+                found_src = str(cand_pk)
+        if found_src:
+            src_path = found_src
+    response = chat_agent.answer_query(req.query, video_id=vid, source_video_path=src_path)
     return response
 
 @app.post("/api/upload")
 async def upload_video(file: UploadFile = File(...)):
-    global current_video_id, current_video_source
-    safe_name = file.filename.replace(" ", "_")
+    global current_video_id, current_video_source, tracker
+    stream_manager.stop()
+    tracker = SimpleTracker()
+    safe_name = re.sub(r'[#?&%\s]+', '_', file.filename or 'upload.bin')
     target_path = STORAGE_DIR / safe_name
     with open(target_path, "wb") as f:
         content = await file.read()
@@ -243,9 +390,11 @@ async def upload_video(file: UploadFile = File(...)):
 
     if is_image:
         # Run trained threat engine & YOLO detector on uploaded image
-        analysis = threat_engine.analyze_image(str(target_path), KEYFRAMES_DIR)
         current_video_id = Path(safe_name).stem
         current_video_source = str(target_path)
+        delete_events_for_video(current_video_id)
+        vector_store.delete_video(current_video_id)
+        analysis = threat_engine.analyze_image(str(target_path), KEYFRAMES_DIR)
 
         # Copy annotated image to frontend/public for instant zero-latency web serving
         try:
@@ -272,6 +421,10 @@ async def upload_video(file: UploadFile = File(...)):
             "keyframe_path": analysis["annotated_image_url"]
         }
         save_event(event_record)
+        vector_store.add_event(
+            event_id, analysis["summary"], current_video_id,
+            analysis["category"], 0.0, 0.0
+        )
 
         # Broadcast via WebSocket
         try:
@@ -322,9 +475,12 @@ async def upload_video(file: UploadFile = File(...)):
 
     current_video_id = Path(playable_filename).stem
     current_video_source = str(target_path)
+    track_logger.clear_video(current_video_id)
+    delete_events_for_video(current_video_id)
+    vector_store.delete_video(current_video_id)
 
     # Run trained threat engine & temporal anomaly analysis on video
-    analysis = threat_engine.analyze_video(str(target_path), KEYFRAMES_DIR)
+    analysis = threat_engine.analyze_video(str(target_path), KEYFRAMES_DIR, video_id=current_video_id)
 
     # Register event in database
     event_id = f"evt_{int(time.time() * 1000)}"
@@ -339,9 +495,14 @@ async def upload_video(file: UploadFile = File(...)):
         "severity": analysis["severity"],
         "needs_review": analysis["is_threat"],
         "summary": analysis["summary"],
+        "bbox": [int(v) for v in analysis.get("best_bbox", [])],
         "keyframe_path": analysis["annotated_image_url"]
     }
     save_event(event_record)
+    vector_store.add_event(
+        event_id, analysis["summary"], current_video_id,
+        analysis["category"], analysis["t_start"], analysis["t_end"]
+    )
 
     # Copy to frontend/public for instant local zero-latency web serving
     try:
@@ -411,6 +572,99 @@ def update_zones(zones: Dict[str, Any]):
     global zones_config
     zones_config.update(zones)
     return {"status": "success", "zones": zones_config}
+
+
+@app.get("/api/tracks/{video_id}")
+def get_video_tracks(video_id: str):
+    global current_video_id, current_video_source
+    safe_id = Path(video_id).stem
+    candidate_video = None
+    for ext in (".mp4", ".avi", ".mov", ".mkv", ".webm"):
+        p = STORAGE_DIR / f"{safe_id}{ext}"
+        if p.exists():
+            candidate_video = p
+            break
+
+    if candidate_video is not None:
+        current_video_id = safe_id
+        current_video_source = str(candidate_video)
+
+    df = track_logger.get_tracks_dataframe(safe_id)
+    if df.empty and candidate_video is not None:
+        track_logger.clear_video(safe_id)
+        delete_events_for_video(safe_id)
+        vector_store.delete_video(safe_id)
+        analysis = threat_engine.analyze_video(str(candidate_video), KEYFRAMES_DIR, video_id=safe_id)
+        event_id = f"evt_{safe_id}"
+        event_record = {
+            "event_id": event_id,
+            "video_id": safe_id,
+            "camera_id": "demo_feed",
+            "t_start": analysis["t_start"],
+            "t_end": analysis["t_end"],
+            "category": analysis["category"],
+            "confidence": analysis["confidence"],
+            "severity": analysis["severity"],
+            "needs_review": analysis["is_threat"],
+            "summary": analysis["summary"],
+            "bbox": [int(v) for v in analysis.get("best_bbox", [])],
+            "keyframe_path": analysis["annotated_image_url"],
+        }
+        save_event(event_record)
+        vector_store.add_event(
+            event_id, analysis["summary"], safe_id,
+            analysis["category"], analysis["t_start"], analysis["t_end"]
+        )
+        return {
+            "video_id": safe_id,
+            "frame_width": analysis["frame_width"],
+            "frame_height": analysis["frame_height"],
+            "frames": analysis["frame_tracks"],
+            "analysis": analysis,
+        }
+
+    if df.empty:
+        return {"video_id": safe_id, "frame_width": 640, "frame_height": 360, "frames": []}
+
+    fw, fh = 640, 360
+    if candidate_video is not None:
+        cap = cv2.VideoCapture(str(candidate_video))
+        if cap.isOpened():
+            fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+            fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 360
+            cap.release()
+
+    frames = []
+    for ts, grp in df.groupby("timestamp", sort=True):
+        boxes = []
+        frame_cat = "normal"
+        frame_threat = False
+        for _, row in grp.iterrows():
+            cat = str(row.get("category", "normal"))
+            is_actor = float(row.get("anomaly_weight", 0.0)) > 0.0
+            if is_actor and cat != "normal":
+                frame_cat = cat
+                frame_threat = True
+            x1, y1, x2, y2 = float(row["x1"]), float(row["y1"]), float(row["x2"]), float(row["y2"])
+            cls_n = str(row.get("class_name", "person"))
+            boxes.append({
+                "id": int(row["track_id"]),
+                "x1": x1,
+                "y1": y1,
+                "x2": x2,
+                "y2": y2,
+                "nx1": round(max(0.0, min(1.0, x1 / max(1, fw))), 5),
+                "ny1": round(max(0.0, min(1.0, y1 / max(1, fh))), 5),
+                "nx2": round(max(0.0, min(1.0, x2 / max(1, fw))), 5),
+                "ny2": round(max(0.0, min(1.0, y2 / max(1, fh))), 5),
+                "class_name": cls_n,
+                "conf": float(row.get("confidence", 0.9)),
+                "category": cat,
+                "is_threat_obj": cls_n in ("pistol", "knife", "fire", "smoke"),
+                "is_incident_actor": is_actor,
+            })
+        frames.append({"t": float(ts), "width": fw, "height": fh, "category": frame_cat, "is_threat": frame_threat, "boxes": boxes})
+    return {"video_id": safe_id, "frame_width": fw, "frame_height": fh, "frames": frames}
 
 @app.websocket("/ws/live")
 async def websocket_endpoint(websocket: WebSocket):

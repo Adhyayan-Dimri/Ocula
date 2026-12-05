@@ -12,57 +12,34 @@ import {
   ZoomIn, 
   Eye, 
   EyeOff, 
-  Globe, 
   FileText, 
   Sparkles, 
   Clock, 
   Activity, 
   AlertTriangle, 
   X, 
-  Check, 
   Menu,
   Plus,
   Compass,
   ArrowUpRight,
-  ChevronDown
+  ChevronDown,
+  User,
+  LogOut,
+  ArrowLeft
 } from 'lucide-react';
 
-export default function App() {
-  // Session State: null for Google Stitch Home, or an active session object
-  const [activeSession, setActiveSession] = useState(null);
-  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
-  const [showSystemIntel, setShowSystemIntel] = useState(false);
-  const [sessionList, setSessionList] = useState([
-    { id: "sess_primary", title: "Primary Surveillance Feed", timestamp: "Active", source: "Camera" }
-  ]);
-
-  // Telemetry (Actual FPS & latency)
-  const [telemetry, setTelemetry] = useState({
-    fps: 28.4,
-    latency_ms: 38.0,
-    active_tracks: 2,
-    unique_people: 4,
-    dropped_frames: 0,
-    vram_gb: 3.1,
-    device: "Gemma 3 4B-IT (4-Bit) | Metal / CUDA"
-  });
-
-  // Video & Image Media State
-  const [mediaType, setMediaType] = useState('video'); // 'video' | 'image'
-  const [annotatedImg, setAnnotatedImg] = useState(null);
-  const [videoSrc, setVideoSrc] = useState('/demo_surveillance.mp4');
-  const [isWebcamActive, setIsWebcamActive] = useState(false);
-  const [showBBoxes, setShowBBoxes] = useState(true);
-  const [claheGrade, setClaheGrade] = useState(false);
-  const [isUploading, setIsUploading] = useState(false);
-
-  // Home Prompt States
-  const [homePrompt, setHomePrompt] = useState('');
-  const [showLinkInput, setShowLinkInput] = useState(false);
-  const [pastedUrl, setPastedUrl] = useState('');
-
-  // Events & Timeline
-  const [events, setEvents] = useState([
+const DEFAULT_PRIMARY_SESSION = {
+  id: "sess_primary",
+  title: "Primary Surveillance Feed",
+  timestamp: "Active",
+  source: "Camera",
+  mediaType: "video",
+  videoSrc: "/demo_surveillance.mp4",
+  annotatedImg: null,
+  activeVideoId: "demo_surveillance",
+  videoTracks: [],
+  videoMeta: { width: 640, height: 360 },
+  events: [
     {
       event_id: "evt_101",
       category: "suspicious_activity",
@@ -81,27 +58,350 @@ export default function App() {
       severity: "high",
       summary: "Individual observed with sustained horizontal aspect ratio and zero locomotion on floor surface."
     }
-  ]);
-
-  // Conversational Query State
-  const [messages, setMessages] = useState([
+  ],
+  messages: [
     {
       sender: "bot",
-      text: "Hello, Operator. Ocula is actively monitoring the video feed with Gemma 3 4B-IT quantized to 4-bit. You can ask for whole video summaries, specific timestamp events, or request activity heatmaps."
+      text: "Hello, Operator. Ocula is actively analyzing the video feed with local Qwen2.5-VL and LanceDB RAG. Ask about people counts, categories, timestamps, visual details, or activity heatmaps."
     }
-  ]);
+  ],
+  isWebcamActive: false,
+  isUploading: false,
+};
+
+export default function App() {
+  // Multi-session state: null for Home Prompt View, or active session ID in sessionList
+  const [activeSessionId, setActiveSessionId] = useState(null);
+  const [isDrawerOpen, setIsDrawerOpen] = useState(false);
+  const [showSystemIntel, setShowSystemIntel] = useState(false);
+  const [sessionList, setSessionList] = useState([DEFAULT_PRIMARY_SESSION]);
+
+  // Derived per-session state so each analysis keeps its own video, boxes, events, and chat
+  const activeSession = sessionList.find((s) => s.id === activeSessionId) || null;
+  const mediaType = activeSession?.mediaType ?? 'video';
+  const annotatedImg = activeSession?.annotatedImg ?? null;
+  const videoSrc = activeSession?.videoSrc ?? '/demo_surveillance.mp4';
+  const activeVideoId = activeSession?.activeVideoId ?? null;
+  const videoTracks = activeSession?.videoTracks ?? [];
+  const videoMeta = activeSession?.videoMeta ?? { width: 640, height: 360 };
+  const events = activeSession?.events ?? [];
+  const messages = activeSession?.messages ?? [];
+  const isWebcamActive = activeSession?.isWebcamActive ?? false;
+  const isUploading = activeSession?.isUploading ?? false;
+
+  // Telemetry (Populated dynamically from backend /api/status)
+  const [telemetry, setTelemetry] = useState({
+    fps: 28.4,
+    latency_ms: 38.0,
+    active_tracks: 0,
+    unique_people: 0,
+    dropped_frames: 0,
+    vram_gb: 0,
+    device: "Local Edge Runtime",
+    modelEngine: "Qwen2.5-VL-3B"
+  });
+
+  useEffect(() => {
+    fetch('http://localhost:8000/api/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!data) return;
+        setTelemetry((prev) => ({
+          ...prev,
+          fps: data.metrics?.fps ?? prev.fps,
+          latency_ms: data.metrics?.latency_ms ?? prev.latency_ms,
+          device: data.hardware?.name || prev.device,
+          vram_gb: data.hardware?.vram_gb ?? prev.vram_gb,
+          modelEngine: data.model_engine || prev.modelEngine,
+        }));
+      })
+      .catch(() => {});
+  }, []);
+
+  const [liveTracks, setLiveTracks] = useState([]);
+  const [showBBoxes, setShowBBoxes] = useState(true);
+  const [claheGrade, setClaheGrade] = useState(false);
+
+  // Home Prompt States
+  const [homePrompt, setHomePrompt] = useState('');
+  const [showLinkInput, setShowLinkInput] = useState(false);
+  const [pastedUrl, setPastedUrl] = useState('');
+
+  // Conversational Query State
   const [chatInput, setChatInput] = useState('');
   const [isQuerying, setIsQuerying] = useState(false);
 
-  // Modals: 'privacy' | 'terms' | 'domain' | 'zoom'
+  // Modals: 'privacy' | 'terms' | 'zoom'
   const [modalType, setModalType] = useState(null);
-  const [customDomain, setCustomDomain] = useState('vision.ocula.internal');
+  // Dedicated full-stage Account view: null | 'auth' | 'profile'
+  const [accountView, setAccountView] = useState(null);
+
+  // Account & Persistent Session History State
+  const [currentUser, setCurrentUser] = useState(null);
+  const [authToken, setAuthToken] = useState(() => {
+    try {
+      return localStorage.getItem('ocula_auth_token') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [authMode, setAuthMode] = useState('login');
+  const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' });
+  const [showAuthPassword, setShowAuthPassword] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [isAuthBusy, setIsAuthBusy] = useState(false);
+  const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
 
   // DOM Refs
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const wsRef = useRef(null);
   const fileInputRef = useRef(null);
+  const profileMenuRef = useRef(null);
+  const activeVideoIdRef = useRef(activeVideoId);
+  activeVideoIdRef.current = activeVideoId;
+  const authTokenRef = useRef(authToken);
+  authTokenRef.current = authToken;
+  const sessionsRef = useRef(sessionList);
+  sessionsRef.current = sessionList;
+
+  const getInitials = (name) => {
+    const parts = (name || 'U').trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return (parts[0][0] + parts[1][0]).toUpperCase();
+    }
+    return (parts[0]?.[0] || 'U').toUpperCase();
+  };
+
+  useEffect(() => {
+    if (!isProfileMenuOpen) return;
+    const onPointerDown = (e) => {
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target)) {
+        setIsProfileMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setIsProfileMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isProfileMenuOpen]);
+
+  const persistSessionToServer = (sess) => {
+    const token = authTokenRef.current;
+    if (!token || !sess || !sess.id) return;
+    const { videoTracks: _omitTracks, ...serializable } = sess;
+    fetch('http://localhost:8000/api/user/sessions', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ session: serializable }),
+    }).catch(() => {});
+  };
+
+  // Hydrate authenticated user + their persisted chats/analyses on page load.
+  // Guest (logged-out) sessions are intentionally never stored across reloads.
+  useEffect(() => {
+    const token = authTokenRef.current;
+    if (!token) return;
+    let cancelled = false;
+    fetch('http://localhost:8000/api/auth/me', {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        if (data && data.user) {
+          setCurrentUser(data.user);
+          const restored = Array.isArray(data.sessions) && data.sessions.length > 0
+            ? data.sessions
+            : [DEFAULT_PRIMARY_SESSION];
+          sessionsRef.current = restored;
+          setSessionList(restored);
+        } else {
+          try {
+            localStorage.removeItem('ocula_auth_token');
+          } catch {}
+          authTokenRef.current = '';
+          setAuthToken('');
+          setCurrentUser(null);
+        }
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  const handleAuthSubmit = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setIsAuthBusy(true);
+    const endpoint = authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+    const bodyPayload = authMode === 'register'
+      ? { name: authForm.name, email: authForm.email, password: authForm.password }
+      : { email: authForm.email, password: authForm.password };
+
+    try {
+      const res = await fetch(`http://localhost:8000${endpoint}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bodyPayload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.detail || 'Authentication failed.');
+        return;
+      }
+      try {
+        localStorage.setItem('ocula_auth_token', data.token);
+      } catch {}
+      authTokenRef.current = data.token;
+      setAuthToken(data.token);
+      setCurrentUser(data.user);
+
+      const userSessions = Array.isArray(data.sessions) && data.sessions.length > 0
+        ? data.sessions
+        : [DEFAULT_PRIMARY_SESSION];
+      sessionsRef.current = userSessions;
+      setSessionList(userSessions);
+      setActiveSessionId(null);
+      setLiveTracks([]);
+      setAuthForm({ name: '', email: '', password: '' });
+      setAccountView(null);
+      setModalType(null);
+    } catch (err) {
+      setAuthError('Unable to reach Ocula backend server.');
+    } finally {
+      setIsAuthBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    const token = authTokenRef.current;
+    if (token) {
+      fetch('http://localhost:8000/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+    try {
+      localStorage.removeItem('ocula_auth_token');
+    } catch {}
+    authTokenRef.current = '';
+    setAuthToken('');
+    setCurrentUser(null);
+    sessionsRef.current = [DEFAULT_PRIMARY_SESSION];
+    setSessionList([DEFAULT_PRIMARY_SESSION]);
+    setActiveSessionId(null);
+    setLiveTracks([]);
+    setChatInput('');
+    setAccountView(null);
+    setIsProfileMenuOpen(false);
+    setModalType(null);
+  };
+
+  const updateSession = (sessionId, updater, { persist = true } = {}) => {
+    const nextList = sessionsRef.current.map((sess) => {
+      if (sess.id !== sessionId) return sess;
+      const patch = typeof updater === 'function' ? updater(sess) : updater;
+      const updated = { ...sess, ...patch };
+      if (persist) {
+        persistSessionToServer(updated);
+      }
+      return updated;
+    });
+    sessionsRef.current = nextList;
+    setSessionList(nextList);
+  };
+
+  const createNewSession = ({
+    id = `sess_${Date.now()}`,
+    title,
+    source,
+    mediaType: mType = 'video',
+    videoSrc: src = '',
+    annotatedImg: img = null,
+    activeVideoId: vid = null,
+    events: evts = [],
+    messages: msgs = [
+      {
+        sender: "bot",
+        text: "Hello, Operator. Ocula is ready on this analysis session. Ask about people counts, categories, timestamps, visual details, or heatmaps."
+      }
+    ],
+    isWebcamActive: webcam = false,
+    isUploading: uploading = false,
+  }) => {
+    const newSess = {
+      id,
+      title,
+      timestamp: "Just now",
+      source,
+      mediaType: mType,
+      videoSrc: src,
+      annotatedImg: img,
+      activeVideoId: vid,
+      videoTracks: [],
+      videoMeta: { width: 640, height: 360 },
+      events: evts,
+      messages: msgs,
+      isWebcamActive: webcam,
+      isUploading: uploading,
+    };
+    const nextList = [newSess, ...sessionsRef.current];
+    sessionsRef.current = nextList;
+    setSessionList(nextList);
+    setActiveSessionId(newSess.id);
+    if (!uploading) {
+      persistSessionToServer(newSess);
+    }
+    return newSess;
+  };
+
+  const startNewAnalysis = () => {
+    setAccountView(null);
+    setActiveSessionId(null);
+    setLiveTracks([]);
+    setHomePrompt('');
+    setShowLinkInput(false);
+    setPastedUrl('');
+    setChatInput('');
+    setIsDrawerOpen(false);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const selectSession = (sessionId) => {
+    setAccountView(null);
+    setActiveSessionId(sessionId);
+    setLiveTracks([]);
+    setChatInput('');
+    setIsDrawerOpen(false);
+  };
+
+  const deleteSession = (e, sessionId) => {
+    e.stopPropagation();
+    const nextList = sessionsRef.current.filter((s) => s.id !== sessionId);
+    sessionsRef.current = nextList;
+    setSessionList(nextList);
+    if (authTokenRef.current) {
+      fetch(`http://localhost:8000/api/user/sessions/${encodeURIComponent(sessionId)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authTokenRef.current}` },
+      }).catch(() => {});
+    }
+    if (activeSessionId === sessionId) {
+      setActiveSessionId(null);
+      setLiveTracks([]);
+      setChatInput('');
+    }
+  };
 
   // WebSocket Live Stream Connection
   useEffect(() => {
@@ -122,8 +422,44 @@ export default function App() {
               unique_people: data.metrics.unique_people ?? prev.unique_people,
               dropped_frames: data.metrics.dropped_frames ?? prev.dropped_frames
             }));
-          } else if (data.type === 'EVENT_TRIGGER') {
-            setEvents(prev => [data.event, ...prev.slice(0, 19)]);
+            if (Array.isArray(data.tracks)) {
+              const fw = data.frame_w || 640;
+              const fh = data.frame_h || 360;
+              setLiveTracks(
+                data.tracks.map((t) => {
+                  const nbox = t.nbox || [
+                    (t.box?.[0] || 0) / fw,
+                    (t.box?.[1] || 0) / fh,
+                    (t.box?.[2] || 0) / fw,
+                    (t.box?.[3] || 0) / fh,
+                  ];
+                  return {
+                    id: t.id,
+                    nx1: nbox[0],
+                    ny1: nbox[1],
+                    nx2: nbox[2],
+                    ny2: nbox[3],
+                    class_name: t.class || 'person',
+                    conf: t.conf ?? 0.9,
+                    category: t.category || 'normal',
+                    is_incident_actor: Boolean(t.is_incident_actor || (t.category && t.category !== 'normal')),
+                    is_threat_obj: ['pistol', 'knife', 'fire', 'smoke'].includes(t.class),
+                  };
+                })
+              );
+            }
+          } else if (data.type === 'NEW_EVENT' || data.type === 'EVENT_TRIGGER') {
+            const evt = data.event;
+            if (evt && evt.video_id) {
+              setSessionList((prev) =>
+                prev.map((sess) => {
+                  if (sess.activeVideoId !== evt.video_id) return sess;
+                  const exists = sess.events.some((e) => e.event_id === evt.event_id);
+                  if (exists) return sess;
+                  return { ...sess, events: [evt, ...sess.events.slice(0, 19)] };
+                })
+              );
+            }
           }
         } catch (err) {
           console.error("WS Parse error", err);
@@ -138,86 +474,216 @@ export default function App() {
     };
   }, []);
 
-  // Canvas Bounding Box Painter
+  // Auto-load synced bounding box tracks when viewing a pre-loaded/default video feed
+  useEffect(() => {
+    if (!activeSession || isWebcamActive || mediaType !== 'video' || !videoSrc || videoSrc.startsWith('blob:') || videoTracks.length > 0) {
+      return;
+    }
+    const targetSessionId = activeSession.id;
+    const cleanName = videoSrc.split('/').pop().split('?')[0];
+    const vidStem = cleanName.replace(/\.[^/.]+$/, '');
+    if (!vidStem) return;
+    let cancelled = false;
+    fetch(`http://localhost:8000/api/tracks/${encodeURIComponent(vidStem)}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !Array.isArray(data.frames) || data.frames.length === 0) return;
+        const patch = {
+          videoTracks: data.frames,
+        };
+        if (data.video_id) {
+          patch.activeVideoId = data.video_id;
+        }
+        if (data.frame_width && data.frame_height) {
+          patch.videoMeta = { width: data.frame_width, height: data.frame_height };
+        }
+        if (data.analysis) {
+          const ana = data.analysis;
+          patch.events = [{
+            event_id: `evt_${Date.now()}`,
+            category: ana.category,
+            t_start: ana.t_start || 0.0,
+            t_end: ana.t_end || 0.0,
+            confidence: ana.confidence,
+            severity: ana.severity,
+            summary: ana.summary,
+          }];
+        }
+        updateSession(targetSessionId, patch, { persist: false });
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [activeSession?.id, isWebcamActive, mediaType, videoSrc, videoTracks.length]);
+
+  // Synchronized, Aspect-Ratio-Exact Canvas Bounding Box Painter
   useEffect(() => {
     let animId;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+
+    const getBoxesForTime = (curTime) => {
+      if (isWebcamActive || videoTracks.length === 0) {
+        return { boxes: liveTracks, frameCat: 'normal', frameIsThreat: false };
+      }
+
+      // Binary search for bracketing frames around video.currentTime
+      let lo = 0;
+      let hi = videoTracks.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (videoTracks[mid].t < curTime) lo = mid + 1;
+        else hi = mid;
+      }
+
+      const nextFrame = videoTracks[lo];
+      const prevFrame = lo > 0 ? videoTracks[lo - 1] : nextFrame;
+
+      // Pick nearest frame within tolerance
+      const distPrev = Math.abs(curTime - prevFrame.t);
+      const distNext = Math.abs(nextFrame.t - curTime);
+      const nearest = distPrev <= distNext ? prevFrame : nextFrame;
+
+      if (Math.min(distPrev, distNext) > 0.65) {
+        return { boxes: [], frameCat: 'normal', frameIsThreat: false };
+      }
+
+      // Smooth linear interpolation between prevFrame and nextFrame for matching track IDs
+      if (prevFrame !== nextFrame && nextFrame.t > prevFrame.t && curTime >= prevFrame.t && curTime <= nextFrame.t && (nextFrame.t - prevFrame.t) <= 0.65) {
+        const alpha = (curTime - prevFrame.t) / (nextFrame.t - prevFrame.t);
+        const nextById = new Map((nextFrame.boxes || []).map((b) => [b.id, b]));
+        const interpolated = (prevFrame.boxes || []).map((b) => {
+          const nb = nextById.get(b.id);
+          if (!nb) return b;
+          return {
+            ...b,
+            nx1: b.nx1 + (nb.nx1 - b.nx1) * alpha,
+            ny1: b.ny1 + (nb.ny1 - b.ny1) * alpha,
+            nx2: b.nx2 + (nb.nx2 - b.nx2) * alpha,
+            ny2: b.ny2 + (nb.ny2 - b.ny2) * alpha,
+            is_incident_actor: b.is_incident_actor || nb.is_incident_actor,
+          };
+        });
+        return {
+          boxes: interpolated,
+          frameCat: nearest.category || 'normal',
+          frameIsThreat: Boolean(nearest.is_threat),
+        };
+      }
+
+      return {
+        boxes: nearest.boxes || [],
+        frameCat: nearest.category || 'normal',
+        frameIsThreat: Boolean(nearest.is_threat),
+      };
+    };
 
     const drawOverlay = () => {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const canvas = canvasRef.current;
+      const videoEl = videoRef.current;
+      if (!canvas) {
+        animId = requestAnimationFrame(drawOverlay);
+        return;
+      }
 
-      if (showBBoxes && activeSession) {
-        const time = Date.now() / 1000;
-        // Subject 1
-        const x1 = 180 + Math.sin(time * 0.7) * 25;
-        const y1 = 120 + Math.cos(time * 0.5) * 15;
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x1, y1, 80, 160);
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.85)';
-        ctx.fillRect(x1, y1 - 22, 110, 22);
-        ctx.fillStyle = '#000000';
-        ctx.font = 'bold 11px JetBrains Mono, monospace';
-        ctx.fillText('Person #1 [94%]', x1 + 4, y1 - 7);
+      const stageEl = canvas.parentElement;
+      const stageW = stageEl ? stageEl.clientWidth : 640;
+      const stageH = stageEl ? stageEl.clientHeight : 360;
+      const dpr = window.devicePixelRatio || 1;
+      const targetW = Math.max(1, Math.round(stageW * dpr));
+      const targetH = Math.max(1, Math.round(stageH * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
 
-        // Subject 2 (Anomalous)
-        const x2 = 380 + Math.cos(time * 0.4) * 35;
-        const y2 = 140 + Math.sin(time * 0.6) * 10;
-        ctx.strokeStyle = '#f87171';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(x2, y2, 85, 155);
-        ctx.fillStyle = 'rgba(239, 68, 68, 0.9)';
-        ctx.fillRect(x2, y2 - 22, 130, 22);
-        ctx.fillStyle = '#ffffff';
-        ctx.font = 'bold 11px JetBrains Mono, monospace';
-        ctx.fillText('Loitering: 4.8s [89%]', x2 + 4, y2 - 7);
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, stageW, stageH);
+
+      if (showBBoxes && activeSession && videoEl) {
+        // Compute exact object-fit: contain rendered video sub-rectangle
+        const vw = videoEl.videoWidth || videoMeta.width || stageW;
+        const vh = videoEl.videoHeight || videoMeta.height || stageH;
+        const scale = Math.min(stageW / Math.max(1, vw), stageH / Math.max(1, vh));
+        const drawW = vw * scale;
+        const drawH = vh * scale;
+        const offsetX = (stageW - drawW) / 2;
+        const offsetY = (stageH - drawH) / 2;
+
+        const curTime = videoEl.currentTime || 0;
+        const { boxes, frameCat, frameIsThreat } = getBoxesForTime(curTime);
+
+        boxes.forEach((b) => {
+          const x1 = offsetX + b.nx1 * drawW;
+          const y1 = offsetY + b.ny1 * drawH;
+          const bw = Math.max(2, (b.nx2 - b.nx1) * drawW);
+          const bh = Math.max(2, (b.ny2 - b.ny1) * drawH);
+
+          const isThreatBox = Boolean(b.is_incident_actor || b.is_threat_obj);
+          const strokeColor = isThreatBox ? '#ef4444' : '#38bdf8';
+          const fillTint = isThreatBox ? 'rgba(239, 68, 68, 0.16)' : 'rgba(56, 189, 248, 0.08)';
+
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = isThreatBox ? 2.5 : 1.5;
+          ctx.fillStyle = fillTint;
+          ctx.fillRect(x1, y1, bw, bh);
+          ctx.strokeRect(x1, y1, bw, bh);
+
+          const confPct = Math.round((b.conf || 0.85) * 100);
+          const tag = b.is_threat_obj
+            ? `${(b.class_name || 'THREAT').toUpperCase()} ${confPct}%`
+            : isThreatBox && frameIsThreat
+              ? `#${b.id} ${frameCat.replace('_', ' ').toUpperCase()} ${confPct}%`
+              : `#${b.id} ${b.class_name || 'person'} ${confPct}%`;
+
+          ctx.font = 'bold 11px JetBrains Mono, monospace';
+          const textW = ctx.measureText(tag).width + 10;
+          const badgeY = y1 >= 22 ? y1 - 20 : y1 + 2;
+          ctx.fillStyle = isThreatBox ? 'rgba(239, 68, 68, 0.92)' : 'rgba(56, 189, 248, 0.88)';
+          ctx.fillRect(x1, badgeY, Math.max(textW, 64), 20);
+          ctx.fillStyle = isThreatBox ? '#ffffff' : '#020617';
+          ctx.fillText(tag, x1 + 5, badgeY + 14);
+        });
       }
 
       animId = requestAnimationFrame(drawOverlay);
     };
 
-    drawOverlay();
+    animId = requestAnimationFrame(drawOverlay);
     return () => cancelAnimationFrame(animId);
-  }, [showBBoxes, activeSession]);
+  }, [showBBoxes, activeSession, videoTracks, liveTracks, videoMeta, isWebcamActive]);
 
-  // Multi-Modal Video & Image Ingestion Handler
+  // Multi-Modal Video & Image Ingestion Handler (creates a dedicated isolated session)
   const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
 
-    setIsUploading(true);
-
+    setLiveTracks([]);
     const isImg = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|bmp)$/i.test(file.name);
-    setMediaType(isImg ? 'image' : 'video');
-
-    // 1. Immediately create local Blob URL
     const isDirectlyPlayable = /\.(mp4|webm|ogg)$/i.test(file.name);
     const localBlobUrl = URL.createObjectURL(file);
-    if (isImg) {
-      setAnnotatedImg(localBlobUrl);
-    } else {
-      if (isDirectlyPlayable) {
-        setVideoSrc(localBlobUrl);
-      } else {
-        // Clear previous video source so broken player box isn't rendered while transcoding
-        setVideoSrc("");
-      }
-    }
-    setIsWebcamActive(false);
+    let resolvedMediaType = isImg ? 'image' : 'video';
 
-    // 2. Open active session
-    const sessionObj = {
-      id: `sess_${Date.now()}`,
+    const newSess = createNewSession({
       title: file.name,
-      timestamp: "Just now",
-      source: isImg ? "Uploaded Image" : "Uploaded Video"
-    };
-    setActiveSession(sessionObj);
-    setSessionList(prev => [sessionObj, ...prev]);
+      source: isImg ? "Uploaded Image" : "Uploaded Video",
+      mediaType: resolvedMediaType,
+      videoSrc: (!isImg && isDirectlyPlayable) ? localBlobUrl : '',
+      annotatedImg: isImg ? localBlobUrl : null,
+      activeVideoId: null,
+      events: [],
+      messages: [
+        {
+          sender: "bot",
+          text: `Analyzing ${file.name} with Ocula perception + Qwen2.5-VL. Ask about people counts, categories, visual details, timestamps, or heatmaps.`
+        }
+      ],
+      isWebcamActive: false,
+      isUploading: true,
+    });
+    const targetSessionId = newSess.id;
 
-    // 3. Send media to backend
     const formData = new FormData();
     formData.append("file", file);
 
@@ -229,22 +695,34 @@ export default function App() {
       const result = await response.json();
       console.log("Analysis Result from Backend:", result);
 
+      const patch = { isUploading: false };
+      if (result.media_type) {
+        resolvedMediaType = result.media_type;
+        patch.mediaType = result.media_type;
+      }
+      if (result.video_id) {
+        patch.activeVideoId = result.video_id;
+      }
+
       if (result.analysis) {
         const ana = result.analysis;
         if (ana.annotated_image_url) {
-          const fullImgUrl = ana.annotated_image_url.startsWith('http')
+          patch.annotatedImg = ana.annotated_image_url.startsWith('http')
             ? ana.annotated_image_url
             : `http://localhost:8000${ana.annotated_image_url}`;
-          setAnnotatedImg(fullImgUrl);
         }
 
-        // If it's a video, update videoSrc to the 100% playable H.264 URL!
-        if (!isImg && (result.video_url || result.relative_url)) {
-          const playUrl = result.video_url || result.relative_url;
-          setVideoSrc(playUrl);
+        if (resolvedMediaType !== 'image' && (result.video_url || result.relative_url)) {
+          patch.videoSrc = result.video_url || result.relative_url;
         }
 
-        // Register event in UI events timeline
+        if (Array.isArray(ana.frame_tracks)) {
+          patch.videoTracks = ana.frame_tracks;
+        }
+        if (ana.frame_width && ana.frame_height) {
+          patch.videoMeta = { width: ana.frame_width, height: ana.frame_height };
+        }
+
         const newEvt = {
           event_id: `evt_${Date.now()}`,
           category: ana.category,
@@ -254,16 +732,18 @@ export default function App() {
           severity: ana.severity,
           summary: ana.summary
         };
-        setEvents(prev => [newEvt, ...prev]);
 
-        // Post intelligence finding into the conversation
-        setMessages(prev => [
-          ...prev,
-          {
-            sender: "bot",
-            text: `[Surveillance AI Intelligence] ${ana.label} identified with ${(ana.confidence * 100).toFixed(1)}% confidence.\n\n${ana.summary}`
-          }
-        ]);
+        updateSession(targetSessionId, (prevSess) => ({
+          ...patch,
+          events: [newEvt],
+          messages: [
+            ...prevSess.messages,
+            {
+              sender: "bot",
+              text: `${ana.label} identified with ${(ana.confidence * 100).toFixed(1)}% confidence.\n\n${ana.summary}`
+            }
+          ],
+        }));
 
         if (ana.people_count !== undefined) {
           setTelemetry(prev => ({
@@ -272,12 +752,14 @@ export default function App() {
             active_tracks: ana.detections ? ana.detections.length : prev.active_tracks
           }));
         }
+      } else {
+        updateSession(targetSessionId, patch, { persist: false });
       }
     } catch (err) {
       console.warn("Backend offline or upload handled locally:", err);
+      updateSession(targetSessionId, { isUploading: false });
     } finally {
-      setIsUploading(false);
-      if (!isImg) {
+      if (resolvedMediaType !== 'image') {
         setTimeout(() => {
           if (videoRef.current) {
             videoRef.current.load();
@@ -292,23 +774,25 @@ export default function App() {
   const handleLinkSubmit = async () => {
     if (!pastedUrl.trim()) return;
 
-    const sessionObj = {
-      id: `sess_${Date.now()}`,
+    const newSess = createNewSession({
       title: pastedUrl.slice(0, 32) + "...",
-      timestamp: "Just now",
-      source: "Stream URL"
-    };
-
-    setActiveSession(sessionObj);
-    setSessionList(prev => [sessionObj, ...prev]);
+      source: "Stream URL",
+      mediaType: "video",
+      videoSrc: "",
+      events: [],
+    });
     setShowLinkInput(false);
 
     try {
-      await fetch('http://localhost:8000/api/stream/start', {
+      const res = await fetch('http://localhost:8000/api/stream/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ source_type: 'url', url_or_path: pastedUrl })
       });
+      const data = await res.json();
+      if (data.video_id) {
+        updateSession(newSess.id, { activeVideoId: data.video_id });
+      }
     } catch (err) {
       console.log("URL stream started");
     }
@@ -318,29 +802,37 @@ export default function App() {
   const handleWebcamLaunch = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: true });
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.play();
-      }
-      setIsWebcamActive(true);
-      const sessionObj = {
-        id: `sess_${Date.now()}`,
+      createNewSession({
         title: "Device Camera Stream",
-        timestamp: "Live",
-        source: "Camera"
-      };
-      setActiveSession(sessionObj);
-      setSessionList(prev => [sessionObj, ...prev]);
+        source: "Camera",
+        mediaType: "video",
+        videoSrc: "",
+        activeVideoId: "live_stream",
+        isWebcamActive: true,
+      });
+      setTimeout(() => {
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+        }
+      }, 50);
     } catch (err) {
       alert("Camera input unavailable: " + err.message);
     }
   };
 
-  // Conversational Query Execution
-  const handleExecuteQuery = async (queryText) => {
+  // Conversational Query Execution (scoped strictly to the active session)
+  const handleExecuteQuery = async (queryText, targetSessionOverride = null, targetVideoOverride = null) => {
     if (!queryText.trim()) return;
 
-    setMessages(prev => [...prev, { sender: 'user', text: queryText }]);
+    const targetSessionId = targetSessionOverride || activeSessionId;
+    const targetVideoId = targetVideoOverride ?? activeVideoId;
+
+    if (targetSessionId) {
+      updateSession(targetSessionId, (prevSess) => ({
+        messages: [...prevSess.messages, { sender: 'user', text: queryText }]
+      }));
+    }
     setChatInput('');
     setIsQuerying(true);
 
@@ -348,31 +840,34 @@ export default function App() {
       const res = await fetch('http://localhost:8000/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: queryText, video_id: activeSession?.id || "default_stream" })
+        body: JSON.stringify({ query: queryText, video_id: targetVideoId })
       });
       const data = await res.json();
 
-      setMessages(prev => [
-        ...prev,
-        {
-          sender: 'bot',
-          text: data.answer,
-          media_url: data.media_url,
-          keyframe_url: data.keyframe_url
-        }
-      ]);
+      if (targetSessionId) {
+        updateSession(targetSessionId, (prevSess) => ({
+          messages: [
+            ...prevSess.messages,
+            {
+              sender: 'bot',
+              text: (data.answer || '').replace(/\*\*/g, ''),
+              media_url: data.media_url,
+              keyframe_url: data.keyframe_url
+            }
+          ]
+        }));
+      }
     } catch (err) {
       setTimeout(() => {
-        let answer = `Analysis completed for query: "${queryText}".`;
-        if (queryText.includes("0:11") || queryText.includes("happened") || queryText.includes("incident")) {
-          answer = "At timestamp 00:11, an anomalous incident was classified as Person Down (Calibrated Confidence: 94%). Sustained horizontal posture detected.";
-        } else if (queryText.includes("Summarize") || queryText.includes("summar")) {
-          answer = "Video Summary Log:\n- Analyzed Duration: 00:45\n- Unique Subjects: 4\n- Verified Incidents: Loitering at 00:03 (89% conf), Person Down at 00:11 (94% conf).";
-        } else if (queryText.includes("heatmap")) {
-          answer = "Generated activity heatmap video with TURBO colormap highlighting anomalous movement zones.";
+        if (targetSessionId) {
+          updateSession(targetSessionId, (prevSess) => ({
+            messages: [
+              ...prevSess.messages,
+              { sender: 'bot', text: `Could not reach the Ocula backend for query: "${queryText}". Verify the API server is running on port 8000.` }
+            ]
+          }));
         }
-        setMessages(prev => [...prev, { sender: 'bot', text: answer }]);
-      }, 350);
+      }, 200);
     } finally {
       setIsQuerying(false);
     }
@@ -391,7 +886,7 @@ export default function App() {
 
       <aside className={`stitch-drawer-sidebar ${isDrawerOpen ? 'open' : ''}`}>
         <div className="drawer-header">
-          <div className="stitch-brand-logo" onClick={() => { setActiveSession(null); setIsDrawerOpen(false); }}>
+          <div className="stitch-brand-logo" onClick={startNewAnalysis}>
             <img src="/ocula_crest_lum.png" alt="Ocula" className="stitch-logo-img" />
             <span>Ocula</span>
           </div>
@@ -406,72 +901,94 @@ export default function App() {
 
         <button
           className="new-chat-pill"
-          onClick={() => {
-            setActiveSession(null);
-            setIsDrawerOpen(false);
-          }}
+          onClick={startNewAnalysis}
           title="Start New Analysis"
         >
           <Plus size={16} color="#38bdf8" />
           <span>New Analysis</span>
         </button>
 
-        <div className="drawer-section">
+        <div className="drawer-section drawer-history-section">
           <div className="drawer-section-title">
-            Surveillance Feed
+            Surveillance Analyses ({sessionList.length})
           </div>
-          <button
-            className={`rail-session-item ${activeSession?.id === sessionList[0].id || !activeSession ? 'active' : ''}`}
-            onClick={() => {
-              setActiveSession(sessionList[0]);
-              setIsDrawerOpen(false);
-            }}
-          >
-            <Video size={14} color="#38bdf8" />
-            <span style={{ flex: 1 }}>{activeSession?.title || sessionList[0].title}</span>
-            <span className="live-indicator-dot" />
-          </button>
+          <div className="drawer-history-list">
+            {sessionList.length === 0 ? (
+              <div className="drawer-empty-note">No saved analyses yet.</div>
+            ) : (
+              sessionList.map((sess) => (
+                <div key={sess.id} className="rail-session-row">
+                  <button
+                    className={`rail-session-item ${activeSessionId === sess.id ? 'active' : ''}`}
+                    onClick={() => selectSession(sess.id)}
+                    title={`${sess.title} (${sess.source})`}
+                  >
+                    {sess.mediaType === 'image' ? <Eye size={14} color="#38bdf8" /> : <Video size={14} color="#38bdf8" />}
+                    <span className="rail-session-title">{sess.title}</span>
+                    {activeSessionId === sess.id && <span className="live-indicator-dot" />}
+                  </button>
+                  <button
+                    className="rail-session-delete"
+                    onClick={(e) => deleteSession(e, sess.id)}
+                    title="Remove analysis"
+                    aria-label={`Remove ${sess.title}`}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
         </div>
 
-        <div className="drawer-section" style={{ marginTop: 'auto', marginBottom: '16px' }}>
-          <button 
-            className="drawer-accordion-btn"
+        <div className="drawer-intel-block">
+          <button
+            type="button"
+            className={`drawer-accordion-btn ${showSystemIntel ? 'open' : ''}`}
             onClick={() => setShowSystemIntel(!showSystemIntel)}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <Activity size={14} color="#38bdf8" />
-              <span>System Intelligence</span>
-            </div>
-            <ChevronDown size={14} style={{ transform: showSystemIntel ? 'rotate(180deg)' : 'rotate(0deg)', transition: 'transform 0.2s' }} />
+            <span>System intelligence</span>
+            <ChevronDown
+              size={13}
+              style={{
+                transform: showSystemIntel ? 'rotate(180deg)' : 'rotate(0deg)',
+                transition: 'transform 0.16s ease'
+              }}
+            />
           </button>
 
           {showSystemIntel && (
-            <div className="drawer-telemetry-box" style={{ marginTop: '8px', marginBottom: 0 }}>
+            <div className="drawer-telemetry-box">
               <div className="drawer-telemetry-row">
-                <span>Model Engine</span>
-                <span className="drawer-telemetry-val" style={{ color: '#38bdf8' }}>Gemma 3 4B-IT (4-Bit)</span>
+                <span>Model</span>
+                <span className="drawer-telemetry-val">{telemetry.modelEngine}</span>
               </div>
               <div className="drawer-telemetry-row">
-                <span>Acceleration</span>
-                <span className="drawer-telemetry-val">Apple Silicon / Metal</span>
+                <span>Runtime</span>
+                <span className="drawer-telemetry-val">{telemetry.device}</span>
               </div>
               <div className="drawer-telemetry-row">
-                <span>Live Inference</span>
-                <span className="drawer-telemetry-val">{telemetry.fps.toFixed(1)} FPS | {telemetry.latency_ms.toFixed(1)}ms</span>
+                <span>Throughput</span>
+                <span className="drawer-telemetry-val">{telemetry.fps.toFixed(1)} FPS · {telemetry.latency_ms.toFixed(0)} ms</span>
               </div>
             </div>
           )}
         </div>
 
         <div className="rail-footer">
-          <button className="rail-footer-link" onClick={() => { setModalType('domain'); setIsDrawerOpen(false); }}>
-            <Globe size={13} /> {customDomain}
+          <button
+            type="button"
+            className="rail-footer-link"
+            onClick={() => { setAccountView('privacy'); setIsDrawerOpen(false); }}
+          >
+            Privacy
           </button>
-          <button className="rail-footer-link" onClick={() => { setModalType('privacy'); setIsDrawerOpen(false); }}>
-            <FileText size={13} /> Privacy Policy
-          </button>
-          <button className="rail-footer-link" onClick={() => { setModalType('terms'); setIsDrawerOpen(false); }}>
-            <FileText size={13} /> Terms & Conditions
+          <button
+            type="button"
+            className="rail-footer-link"
+            onClick={() => { setAccountView('terms'); setIsDrawerOpen(false); }}
+          >
+            Terms
           </button>
         </div>
       </aside>
@@ -490,7 +1007,7 @@ export default function App() {
             </button>
             <div 
               className="stitch-brand-logo" 
-              onClick={() => setActiveSession(null)}
+              onClick={startNewAnalysis}
             >
               <img src="/ocula_crest_lum.png" alt="Ocula" className="stitch-logo-img" />
               <span>Ocula</span>
@@ -498,25 +1015,375 @@ export default function App() {
           </div>
 
           <div className="stitch-header-right">
-            <button 
-              className="header-domain-pill" 
-              onClick={() => setModalType('domain')}
-            >
-              <Globe size={13} color="#38bdf8" />
-              <span>{customDomain}</span>
-            </button>
+            {currentUser ? (
+              <div className="profile-menu-anchor" ref={profileMenuRef}>
+                <button
+                  type="button"
+                  className={`header-profile-pill ${isProfileMenuOpen ? 'open' : ''}`}
+                  onClick={() => setIsProfileMenuOpen((v) => !v)}
+                  aria-expanded={isProfileMenuOpen}
+                  title={currentUser.email}
+                >
+                  <span className="profile-avatar-circle">
+                    {getInitials(currentUser.name)}
+                  </span>
+                  <span>{currentUser.name}</span>
+                  <ChevronDown
+                    size={13}
+                    color="#71717a"
+                    style={{
+                      transform: isProfileMenuOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                      transition: 'transform 0.16s ease'
+                    }}
+                  />
+                </button>
+
+                {isProfileMenuOpen && (
+                  <div className="profile-popover-menu" role="menu">
+                    <div className="profile-popover-header">
+                      <span className="profile-popover-avatar">
+                        {getInitials(currentUser.name)}
+                      </span>
+                      <div className="profile-popover-identity">
+                        <span className="profile-popover-name">{currentUser.name}</span>
+                        <span className="profile-popover-email">{currentUser.email}</span>
+                      </div>
+                    </div>
+
+                    <div className="profile-popover-divider" />
+
+                    <div className="profile-popover-section">
+                      <button
+                        type="button"
+                        className="profile-popover-item"
+                        onClick={() => {
+                          setIsProfileMenuOpen(false);
+                          setAccountView('profile');
+                        }}
+                      >
+                        <span className="profile-popover-left">
+                          <User size={14} color="#71717a" />
+                          <span>Account</span>
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="profile-popover-item"
+                        onClick={() => {
+                          setIsProfileMenuOpen(false);
+                          setIsDrawerOpen(true);
+                        }}
+                      >
+                        <span className="profile-popover-left">
+                          <Clock size={14} color="#71717a" />
+                          <span>Saved analyses</span>
+                        </span>
+                        <span className="profile-popover-count">{sessionList.length}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="profile-popover-item"
+                        onClick={() => {
+                          setIsProfileMenuOpen(false);
+                          startNewAnalysis();
+                        }}
+                      >
+                        <span className="profile-popover-left">
+                          <Plus size={14} color="#71717a" />
+                          <span>New analysis</span>
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="profile-popover-divider" />
+
+                    <div className="profile-popover-section">
+                      <button
+                        type="button"
+                        className="profile-popover-item danger"
+                        onClick={handleLogout}
+                      >
+                        <span className="profile-popover-left">
+                          <LogOut size={14} />
+                          <span>Sign out</span>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="header-profile-pill guest-pill"
+                onClick={() => {
+                  setAuthError('');
+                  setAuthMode('login');
+                  setAccountView((v) => (v === 'auth' ? null : 'auth'));
+                }}
+              >
+                <span className="profile-avatar-circle guest">
+                  <User size={13} />
+                </span>
+                <span>Sign in</span>
+              </button>
+            )}
           </div>
         </header>
 
         {/* Main Stage */}
         <main className="aurora-main-stage">
           {/* =============================================================== */}
-          {/* VIEW 1: GOOGLE STITCH HERO PROMPT VIEW (PURE BLACK VOID)        */}
+          {/* ACCOUNT VIEW: EDITORIAL MINIMAL SIGN IN / PROFILE PAGE          */}
           {/* =============================================================== */}
-          {!activeSession ? (
+          {accountView === 'auth' ? (
+            <div className="auth-page-shell">
+              <div className="auth-column">
+                <button
+                  type="button"
+                  className="auth-back-link"
+                  onClick={() => setAccountView(null)}
+                >
+                  <ArrowLeft size={14} /> Back
+                </button>
+
+                <h1 className="auth-page-title">
+                  {authMode === 'login' ? 'Sign in to Ocula' : 'Create your account'}
+                </h1>
+                <p className="auth-page-subtitle">
+                  {authMode === 'login'
+                    ? 'Restore your previous surveillance feeds and conversations.'
+                    : 'Save your analyses, detections, and chat history to your account.'}
+                </p>
+
+                <form className="auth-form" onSubmit={handleAuthSubmit}>
+                  {authMode === 'register' && (
+                    <div className="auth-field-group">
+                      <label className="auth-field-label">Name</label>
+                      <input
+                        type="text"
+                        className="auth-input"
+                        placeholder="Alex"
+                        value={authForm.name}
+                        onChange={(e) => setAuthForm((f) => ({ ...f, name: e.target.value }))}
+                        required
+                        autoFocus
+                      />
+                    </div>
+                  )}
+
+                  <div className="auth-field-group">
+                    <label className="auth-field-label">Email</label>
+                    <input
+                      type="email"
+                      className="auth-input"
+                      placeholder="name@example.com"
+                      value={authForm.email}
+                      onChange={(e) => setAuthForm((f) => ({ ...f, email: e.target.value }))}
+                      required
+                      autoFocus={authMode === 'login'}
+                    />
+                  </div>
+
+                  <div className="auth-field-group">
+                    <label className="auth-field-label">Password</label>
+                    <div className="auth-input-wrap">
+                      <input
+                        type={showAuthPassword ? 'text' : 'password'}
+                        className="auth-input with-toggle"
+                        placeholder="Enter password"
+                        value={authForm.password}
+                        onChange={(e) => setAuthForm((f) => ({ ...f, password: e.target.value }))}
+                        required
+                      />
+                      <button
+                        type="button"
+                        className="auth-pw-toggle"
+                        onClick={() => setShowAuthPassword((v) => !v)}
+                        aria-label={showAuthPassword ? 'Hide password' : 'Show password'}
+                      >
+                        {showAuthPassword ? <EyeOff size={15} /> : <Eye size={15} />}
+                      </button>
+                    </div>
+                  </div>
+
+                  {authError && <div className="auth-error-banner">{authError}</div>}
+
+                  <button
+                    type="submit"
+                    className="auth-submit-btn"
+                    disabled={isAuthBusy}
+                  >
+                    {isAuthBusy
+                      ? 'Please wait...'
+                      : authMode === 'login'
+                        ? 'Continue'
+                        : 'Create account'}
+                  </button>
+                </form>
+
+                <div className="auth-switch-line">
+                  {authMode === 'login' ? (
+                    <>
+                      Don&apos;t have an account?
+                      <button
+                        type="button"
+                        className="auth-switch-btn"
+                        onClick={() => { setAuthMode('register'); setAuthError(''); }}
+                      >
+                        Create one
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      Already have an account?
+                      <button
+                        type="button"
+                        className="auth-switch-btn"
+                        onClick={() => { setAuthMode('login'); setAuthError(''); }}
+                      >
+                        Sign in
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : accountView === 'profile' && currentUser ? (
+            <div className="auth-page-shell">
+              <div className="auth-column">
+                <button
+                  type="button"
+                  className="auth-back-link"
+                  onClick={() => setAccountView(null)}
+                >
+                  <ArrowLeft size={14} /> Back
+                </button>
+
+                <div className="profile-identity-row">
+                  <span className="profile-avatar-clean">
+                    {getInitials(currentUser.name)}
+                  </span>
+                  <div>
+                    <div className="auth-page-title" style={{ fontSize: '1.35rem' }}>{currentUser.name}</div>
+                    <div style={{ fontSize: '0.86rem', color: '#71717a', marginTop: '2px' }}>{currentUser.email}</div>
+                  </div>
+                </div>
+
+                <div className="profile-meta-list">
+                  <div className="profile-meta-row">
+                    <span>Saved analyses</span>
+                    <span className="profile-meta-val">{sessionList.length}</span>
+                  </div>
+                  <div className="profile-meta-row">
+                    <span>Persistence</span>
+                    <span className="profile-meta-val">Synced to account</span>
+                  </div>
+                </div>
+
+                <div className="profile-actions-stack">
+                  <button
+                    type="button"
+                    className="auth-submit-btn"
+                    style={{ marginTop: 0 }}
+                    onClick={() => { setAccountView(null); setIsDrawerOpen(true); }}
+                  >
+                    View saved analyses
+                  </button>
+                  <button
+                    type="button"
+                    className="auth-secondary-btn"
+                    onClick={handleLogout}
+                  >
+                    <LogOut size={14} /> Sign out
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : accountView === 'privacy' ? (
+            <div className="legal-page-shell">
+              <article className="legal-article">
+                <button
+                  type="button"
+                  className="auth-back-link"
+                  onClick={() => setAccountView(null)}
+                >
+                  <ArrowLeft size={14} /> Back
+                </button>
+
+                <h1 className="legal-doc-title">Privacy Policy</h1>
+                <p className="legal-doc-meta">Local Edge Architecture · Updated 2026</p>
+
+                <div className="legal-doc-divider" />
+
+                <section className="legal-section">
+                  <h2 className="legal-section-heading">On-device video processing</h2>
+                  <p className="legal-section-body">
+                    Video frames, object tracks, and conversational queries are processed locally on your configured host hardware. No raw footage or keyframe imagery is sent to external cloud providers or third-party inference APIs.
+                  </p>
+                </section>
+
+                <section className="legal-section">
+                  <h2 className="legal-section-heading">Local storage and account history</h2>
+                  <p className="legal-section-body">
+                    Event metadata, bounding-box tracks, and vector embeddings live in local SQLite, Parquet, and LanceDB files under your workspace directory. If you browse without signing in, session history clears when you close the app; signed-in accounts keep their saved sessions in local SQLite storage until you delete them.
+                  </p>
+                </section>
+
+                <section className="legal-section">
+                  <h2 className="legal-section-heading">Grounded query access</h2>
+                  <p className="legal-section-body">
+                    Chat responses read directly from your local session records, verified tracking tables, and sampled video frames without transmitting history outside your machine.
+                  </p>
+                </section>
+              </article>
+            </div>
+          ) : accountView === 'terms' ? (
+            <div className="legal-page-shell">
+              <article className="legal-article">
+                <button
+                  type="button"
+                  className="auth-back-link"
+                  onClick={() => setAccountView(null)}
+                >
+                  <ArrowLeft size={14} /> Back
+                </button>
+
+                <h1 className="legal-doc-title">Terms of Service</h1>
+                <p className="legal-doc-meta">Authorized Operator Guidelines · 2026</p>
+
+                <div className="legal-doc-divider" />
+
+                <section className="legal-section">
+                  <h2 className="legal-section-heading">Authorized surveillance use</h2>
+                  <p className="legal-section-body">
+                    Ocula is designed for authorized security operators, safety reviewers, and forensic video analysis. You are responsible for ensuring proper monitoring notices and compliance with applicable local privacy and recording laws.
+                  </p>
+                </section>
+
+                <section className="legal-section">
+                  <h2 className="legal-section-heading">Probabilistic detections</h2>
+                  <p className="legal-section-body">
+                    Activity classifications, bounding boxes, and confidence scores are automated model outputs intended to assist human review rather than replace operator judgment or emergency response protocols.
+                  </p>
+                </section>
+
+                <section className="legal-section">
+                  <h2 className="legal-section-heading">Local credentials and data responsibility</h2>
+                  <p className="legal-section-body">
+                    Account passwords are salted and hashed locally on your host. Operators maintain full custody over uploaded footage, exported clips, and stored analysis logs.
+                  </p>
+                </section>
+              </article>
+            </div>
+          ) : !activeSession ? (
             <div className="stitch-home-container">
               <div className="stitch-greeting-hero">
-                <h1 className="stitch-headline-gradient">Hello, Operator</h1>
+                <h1 className="stitch-headline-gradient">
+                  Hello, {currentUser ? currentUser.name : 'Operator'}
+                </h1>
                 <p className="stitch-subheadline">
                   How can Ocula assist with your video intelligence today?
                 </p>
@@ -533,15 +1400,17 @@ export default function App() {
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       if (homePrompt.trim()) {
-                        const sessionObj = {
-                          id: `sess_${Date.now()}`,
-                          title: homePrompt.slice(0, 28) + "...",
-                          timestamp: "Just now",
-                          source: "Conversational"
-                        };
-                        setActiveSession(sessionObj);
-                        setSessionList(prev => [sessionObj, ...prev]);
-                        handleExecuteQuery(homePrompt);
+                        const promptStr = homePrompt.trim();
+                        const newSess = createNewSession({
+                          title: promptStr.slice(0, 28) + "...",
+                          source: "Conversational",
+                          mediaType: "video",
+                          videoSrc: "/demo_surveillance.mp4",
+                          activeVideoId: "demo_surveillance",
+                          events: DEFAULT_PRIMARY_SESSION.events,
+                        });
+                        setHomePrompt('');
+                        handleExecuteQuery(promptStr, newSess.id, "demo_surveillance");
                       }
                     }
                   }}
@@ -600,15 +1469,17 @@ export default function App() {
                   <button
                     className="stitch-send-btn"
                     onClick={() => {
-                      const sessionObj = {
-                        id: `sess_${Date.now()}`,
-                        title: homePrompt ? homePrompt.slice(0, 28) + "..." : "Active Video Stream",
-                        timestamp: "Just now",
-                        source: "Direct Launch"
-                      };
-                      setActiveSession(sessionObj);
-                      setSessionList(prev => [sessionObj, ...prev]);
-                      if (homePrompt) handleExecuteQuery(homePrompt);
+                      const promptStr = homePrompt.trim();
+                      const newSess = createNewSession({
+                        title: promptStr ? promptStr.slice(0, 28) + "..." : "Active Video Stream",
+                        source: "Direct Launch",
+                        mediaType: "video",
+                        videoSrc: "/demo_surveillance.mp4",
+                        activeVideoId: "demo_surveillance",
+                        events: DEFAULT_PRIMARY_SESSION.events,
+                      });
+                      setHomePrompt('');
+                      if (promptStr) handleExecuteQuery(promptStr, newSess.id, "demo_surveillance");
                     }}
                     title="Execute Intelligence Query"
                   >
@@ -695,7 +1566,7 @@ export default function App() {
                       <>
                         <video
                           ref={videoRef}
-                          key={videoSrc}
+                          key={`${activeSessionId || 'home'}_${videoSrc}`}
                           src={isWebcamActive ? undefined : videoSrc}
                           poster={annotatedImg || undefined}
                           controls
@@ -872,15 +1743,15 @@ export default function App() {
         {/* ================================================================= */}
         {/* COMPLIANCE & INSPECTION MODALS                                    */}
         {/* ================================================================= */}
-        {modalType && (
+        {modalType === 'zoom' && (
           <div className="aurora-modal-backdrop" onClick={() => setModalType(null)}>
-            <div className="aurora-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div
+              className="aurora-modal-card"
+              onClick={(e) => e.stopPropagation()}
+            >
               <div style={{ padding: '20px 24px', borderBottom: '1px solid var(--glass-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: '800', fontSize: '1.1rem' }}>
-                  {modalType === 'privacy' && <><FileText size={18} color="#38bdf8" /> Privacy Policy</>}
-                  {modalType === 'terms' && <><FileText size={18} color="#38bdf8" /> Terms & Conditions</>}
-                  {modalType === 'domain' && <><Globe size={18} color="#38bdf8" /> Custom Domain & Network</>}
-                  {modalType === 'zoom' && <><ZoomIn size={18} color="#38bdf8" /> Kalman-Smoothed Zoom Inspector</>}
+                  <ZoomIn size={18} color="#38bdf8" /> Kalman-Smoothed Zoom Inspector
                 </div>
                 <button className="fluid-pill-btn" onClick={() => setModalType(null)} style={{ padding: '6px 10px' }}>
                   <X size={14} />
@@ -888,72 +1759,27 @@ export default function App() {
               </div>
 
               <div style={{ padding: '24px', overflowY: 'auto', fontSize: '0.9rem', lineHeight: '1.65', color: '#cbd5e1' }}>
-                {modalType === 'privacy' && (
-                  <div>
-                    <h3 style={{ fontSize: '1rem', fontWeight: '700', color: '#f8fafc', marginBottom: '6px' }}>1. Local Edge Processing Commitment</h3>
-                    <p>Ocula processes live surveillance streams entirely on local or private edge infrastructure. No captured video frames, facial imagery, or telemetry are transmitted to external third-party cloud services or paid commercial APIs.</p>
-
-                    <h3 style={{ fontSize: '1rem', fontWeight: '700', color: '#f8fafc', margin: '18px 0 6px' }}>2. Data Retention & Keyframe Storage</h3>
-                    <p>Event keyframes and trajectory coordinates are stored in localized SQLite and Apache Parquet data files. Automated face-blurring and privacy masks may be enabled in the configuration profile prior to ingestion.</p>
-
-                    <h3 style={{ fontSize: '1rem', fontWeight: '700', color: '#f8fafc', margin: '18px 0 6px' }}>3. Audit Trails & Zero Hallucination</h3>
-                    <p>All conversational queries executed against the SQLite and LanceDB vector stores maintain deterministic, audit-logged tool calls without unconstrained data leaks.</p>
-                  </div>
-                )}
-
-                {modalType === 'terms' && (
-                  <div>
-                    <h3 style={{ fontSize: '1rem', fontWeight: '700', color: '#f8fafc', marginBottom: '6px' }}>1. Authorized Operator Usage</h3>
-                    <p>The Ocula system is intended strictly for authorized security operators, safety monitors, and forensic video analysts. Operators must ensure proper notice is provided in monitored zones in accordance with local jurisdictional surveillance regulations.</p>
-
-                    <h3 style={{ fontSize: '1rem', fontWeight: '700', color: '#f8fafc', margin: '18px 0 6px' }}>2. Calibrated Classifications</h3>
-                    <p>Threat classifications (including Person Down, Fighting, and Tailgating) are probabilistic models subject to calibrated confidence thresholds. Flagged events designated with "Needs Review" must be validated by human personnel.</p>
-                  </div>
-                )}
-
-                {modalType === 'domain' && (
-                  <div>
-                    <p style={{ marginBottom: '14px' }}>Configure your enterprise intranet domain or local reverse proxy for secure edge delivery.</p>
-                    <div style={{ display: 'flex', gap: '10px', marginBottom: '16px' }}>
-                      <input
-                        type="text"
-                        className="pill-text-input"
-                        value={customDomain}
-                        onChange={(e) => setCustomDomain(e.target.value)}
-                      />
-                      <button className="fluid-pill-btn" onClick={() => setModalType(null)} style={{ background: '#38bdf8', color: '#000000' }}>
-                        <Check size={14} /> Save Configuration
-                      </button>
-                    </div>
-                    <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-                      Status: Active reverse proxy mapping to `0.0.0.0:5173`.
-                    </div>
-                  </div>
-                )}
-
-                {modalType === 'zoom' && (
-                  <div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
-                      <div>
-                        <div style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: '600', marginBottom: '6px' }}>SOURCE FRAME (WIDE CCTV)</div>
-                        <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px' }}>
-                          <video src={videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
-                        </div>
-                      </div>
-
-                      <div>
-                        <div style={{ fontSize: '0.78rem', color: '#38bdf8', fontWeight: '600', marginBottom: '6px' }}>KALMAN SMOOTHED ZOOM + CLAHE GRADE</div>
-                        <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px', filter: 'contrast(1.4) brightness(1.1)' }}>
-                          <video src={videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scale(1.7)' }} />
-                        </div>
+                <div>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
+                    <div>
+                      <div style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: '600', marginBottom: '6px' }}>SOURCE FRAME (WIDE CCTV)</div>
+                      <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px' }}>
+                        <video src={videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
                       </div>
                     </div>
 
-                    <p style={{ fontSize: '0.84rem', color: '#94a3b8' }}>
-                      The incident crop window applies an exponential moving average (alpha=0.15) over the track union coordinates, preserving a fixed 16:9 aspect ratio and eliminating bounding box jitter. Contrast Limited Adaptive Histogram Equalization (CLAHE) normalizes luminance without clipping sensor highlights.
-                    </p>
+                    <div>
+                      <div style={{ fontSize: '0.78rem', color: '#38bdf8', fontWeight: '600', marginBottom: '6px' }}>KALMAN SMOOTHED ZOOM + CLAHE GRADE</div>
+                      <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px', filter: 'contrast(1.4) brightness(1.1)' }}>
+                        <video src={videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scale(1.7)' }} />
+                      </div>
+                    </div>
                   </div>
-                )}
+
+                  <p style={{ fontSize: '0.84rem', color: '#94a3b8' }}>
+                    The incident crop window applies an exponential moving average (alpha=0.15) over the track union coordinates, preserving a fixed 16:9 aspect ratio and eliminating bounding box jitter. Contrast Limited Adaptive Histogram Equalization (CLAHE) normalizes luminance without clipping sensor highlights.
+                  </p>
+                </div>
               </div>
             </div>
           </div>

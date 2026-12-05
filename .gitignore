@@ -23,9 +23,10 @@ frontend/.vite/
 frontend/public/*converted*
 frontend/public/scvd_*
 frontend/public/*_peak.jpg
+frontend/public/*_annotated.jpg
 frontend/public/*_h264.mp4
 
-# Large surveillance datasets (excluded from Git - 7.1GB)
+# Large surveillance datasets (excluded from Git)
 dataset/
 *.zip
 *.tar.gz
@@ -41,4 +42,6 @@ backend/storage/
 # CRITICAL: Preserve trained neural threat classifier and YOLO models
 !backend/app/perception/threat_classifier.pt
 !backend/app/perception/threat_classes.json
+!backend/app/perception/threat_yolo.pt
+!backend/app/perception/mil_anomaly_head.pt
 !yolo11n.pt

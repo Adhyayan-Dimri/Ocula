@@ -3,22 +3,25 @@
     "normal",
     "violence_fighting",
     "weaponized",
-    "property_crime",
-    "hazard"
+    "hazard",
+    "person_down",
+    "crowd_incident"
   ],
-  "best_val_acc": 0.8731884057971014,
+  "best_val_acc": 0.9015948422124194,
   "taxonomy_labels": {
     "normal": "Normal Surveillance Activity",
     "violence_fighting": "Physical Violence / Fighting / Assault",
     "weaponized": "Weaponized / Armed Threat",
-    "property_crime": "Property Crime / Burglary / Intrusion",
-    "hazard": "Severe Hazard / Fire / Accident"
+    "hazard": "Severe Hazard / Fire / Smoke",
+    "person_down": "Person Down / Fall Incident",
+    "crowd_incident": "Crowd Gathering / High Density"
   },
   "severities": {
     "normal": "low",
     "violence_fighting": "critical",
     "weaponized": "critical",
-    "property_crime": "high",
-    "hazard": "high"
+    "hazard": "high",
+    "person_down": "high",
+    "crowd_incident": "medium"
   }
 }

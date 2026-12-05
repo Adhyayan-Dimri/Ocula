@@ -28,13 +28,20 @@ class TrackLogger:
                 "category": t.get("category", "normal")
             })
 
+    def clear_video(self, video_id: str):
+        self.buffer = [r for r in self.buffer if r.get("video_id") != video_id]
+        parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
+        if parquet_path.exists():
+            parquet_path.unlink()
+
     def flush(self, video_id: str):
-        if not self.buffer:
+        rows = [r for r in self.buffer if r.get("video_id") == video_id]
+        self.buffer = [r for r in self.buffer if r.get("video_id") != video_id]
+        if not rows:
             return None
-        df = pd.DataFrame(self.buffer)
+        df = pd.DataFrame(rows)
         parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
         df.to_parquet(str(parquet_path), index=False)
-        self.buffer.clear()
         return str(parquet_path)
 
     def get_tracks_dataframe(self, video_id: str) -> pd.DataFrame:
