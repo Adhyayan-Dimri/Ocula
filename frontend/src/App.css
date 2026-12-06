@@ -1807,6 +1807,38 @@ html, body {
   overflow: hidden;
 }
 
+.zoom-modal-head {
+  padding: 20px 24px;
+  border-bottom: 1px solid var(--glass-border);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.zoom-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 800;
+  font-size: 1.08rem;
+}
+
+.zoom-modal-body {
+  padding: 24px;
+  overflow-y: auto;
+  font-size: 0.9rem;
+  line-height: 1.65;
+  color: #cbd5e1;
+}
+
+.zoom-compare-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+
 /* ========================================================================== */
 /* RESPONSIVE MOBILE & TABLET WORKSPACE                                       */
 /* ========================================================================== */
@@ -1831,39 +1863,61 @@ html, body {
     height: auto;
     min-height: 0;
     overflow: visible;
-    padding: 14px 16px 28px;
-    gap: 16px;
+    padding: 12px 14px 28px;
+    gap: 14px;
   }
 
   .workstation-visual-stage {
     overflow-y: visible;
     padding-right: 0;
+    gap: 12px;
   }
 
   .aurora-chat-panel {
-    height: 460px;
-    max-height: 68dvh;
+    height: 440px;
+    max-height: 66dvh;
   }
 
   .stitch-suggestion-grid {
     grid-template-columns: 1fr;
-    gap: 12px;
+    gap: 10px;
   }
 }
 
 @media (max-width: 640px) {
   .stitch-top-header {
     padding: 0 12px;
-    height: 56px;
+    height: 54px;
   }
 
   .stitch-header-left {
     gap: 8px;
+    min-width: 0;
+  }
+
+  .stitch-brand-logo {
+    font-size: 1.15rem;
+    gap: 8px;
+  }
+
+  .stitch-logo-img {
+    width: 24px;
+    height: 24px;
+  }
+
+  .brand-sub-badge {
+    display: none;
   }
 
   .header-profile-pill {
-    max-width: 165px;
-    padding: 4px 10px 4px 5px;
+    max-width: 148px;
+    height: 34px;
+    padding: 0 10px 0 5px;
+    font-size: 0.78rem;
+  }
+
+  .header-profile-pill.guest-pill {
+    padding: 0 12px 0 9px;
   }
 
   .profile-pill-name {
@@ -1881,134 +1935,316 @@ html, body {
     padding: 18px 14px;
   }
 
+  /* ---- Mobile Home View ---- */
   .stitch-home-container {
-    padding: 24px 14px 40px;
-    min-height: auto;
+    padding: 18px 14px 32px;
+    min-height: calc(100dvh - 54px);
     justify-content: flex-start;
   }
 
   .stitch-greeting-hero {
-    margin-bottom: 22px;
+    margin-bottom: 18px;
   }
 
   .stitch-headline-gradient {
-    font-size: 2.15rem;
-    margin-bottom: 8px;
+    font-size: 1.95rem;
+    line-height: 1.12;
+    margin-bottom: 6px;
   }
 
   .stitch-subheadline {
-    font-size: 1rem;
+    font-size: 0.95rem;
+    line-height: 1.38;
   }
 
   .stitch-prompt-island {
-    padding: 14px 14px 12px;
+    padding: 14px;
     border-radius: 22px;
-    margin-bottom: 22px;
+    margin-bottom: 18px;
+  }
+
+  .stitch-prompt-island:hover,
+  .stitch-prompt-island:focus-within {
+    transform: none;
   }
 
   .stitch-prompt-textarea {
-    min-height: 70px;
+    min-height: 68px;
     font-size: 16px;
+    line-height: 1.45;
   }
 
   .stitch-prompt-toolbar {
     align-items: flex-end;
-    gap: 10px;
+    gap: 8px;
     padding-top: 12px;
   }
 
+  /* Clean balanced 2x2 action grid beside circular send button */
   .prompt-icon-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 7px;
+    flex: 1;
+    min-width: 0;
   }
 
   .fluid-pill-btn {
-    padding: 8px 11px;
-    font-size: 0.78rem;
+    padding: 9px 8px;
+    font-size: 0.74rem;
+    gap: 5px;
+    justify-content: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .stitch-send-btn {
-    width: 42px;
-    height: 42px;
+    width: 44px;
+    height: 44px;
     flex-shrink: 0;
   }
 
   .link-ingest-bar {
     flex-wrap: wrap;
     gap: 8px;
+    padding: 10px 0 12px;
+  }
+
+  .link-ingest-bar .pill-text-input {
+    width: 100%;
+    flex: 1 1 100%;
   }
 
   .pill-text-input,
   .auth-input {
     font-size: 16px;
+    min-width: 0;
+  }
+
+  .stitch-suggestion-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 13px 14px;
+    border-radius: 16px;
+  }
+
+  .stitch-suggestion-card:hover {
+    transform: none;
+  }
+
+  .suggestion-icon-circle {
+    width: 38px;
+    height: 38px;
+    margin-bottom: 0;
+    flex-shrink: 0;
+  }
+
+  .suggestion-card-text {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .suggestion-card-title {
+    font-size: 0.9rem;
+    margin-bottom: 3px;
+  }
+
+  .suggestion-card-desc {
+    font-size: 0.78rem;
+    line-height: 1.38;
+  }
+
+  /* ---- Mobile Active Workstation ---- */
+  .aurora-workstation-layout {
+    padding: 8px 10px 24px;
+    gap: 12px;
+  }
+
+  .floating-aurora-video-card {
+    border-radius: 18px;
   }
 
   .video-render-stage {
-    margin: 8px;
+    margin: 6px;
+    border-radius: 13px;
+    max-height: 52dvh;
+  }
+
+  .stage-fullscreen-btn {
+    top: 8px;
+    right: 8px;
+    padding: 7px;
+  }
+
+  .stage-fullscreen-btn span {
+    display: none;
+  }
+
+  .stage-live-badge {
+    top: 8px;
+    left: 8px;
+    padding: 4px 9px;
+    font-size: 0.68rem;
+    max-width: calc(100% - 54px);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .video-stage-loading-hud {
+    padding: 10px;
+  }
+
+  .video-loading-card {
+    width: 100%;
+    padding: 12px 13px;
+    gap: 9px;
     border-radius: 14px;
-    max-height: 60dvh;
   }
 
-  .workstation-controls-island {
-    padding: 10px 10px 12px;
-    gap: 8px;
+  .video-loading-top {
+    gap: 9px;
   }
 
-  .pill-action-btn {
-    padding: 8px 11px;
+  .video-loading-title {
     font-size: 0.78rem;
   }
 
+  .video-loading-sub {
+    font-size: 0.68rem;
+  }
+
+  .video-loading-pct {
+    font-size: 0.72rem;
+    padding: 2px 7px;
+  }
+
+  /* Sleek single-row horizontal touch swipe rail instead of cramped 3-row pile */
+  .workstation-controls-island {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 9px 10px;
+    gap: 7px;
+  }
+
+  .workstation-controls-island::-webkit-scrollbar {
+    display: none;
+  }
+
+  .pill-action-btn {
+    padding: 7px 11px;
+    font-size: 0.75rem;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .pill-action-btn:hover {
+    transform: none;
+  }
+
   .aurora-telemetry-row {
-    grid-template-columns: repeat(2, 1fr);
-    gap: 10px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
 
   .telemetry-glass-tile {
-    padding: 12px 14px;
+    flex-direction: row;
+    align-items: baseline;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-radius: 12px;
+    gap: 6px;
+  }
+
+  .tile-label {
+    font-size: 0.65rem;
+    letter-spacing: 0.35px;
+    white-space: nowrap;
   }
 
   .tile-value {
-    font-size: 1.15rem;
+    font-size: 0.94rem;
+    line-height: 1.15;
+    white-space: nowrap;
   }
 
   .timeline-glass-card {
-    padding: 12px 14px;
+    padding: 12px;
+    border-radius: 16px;
   }
 
   .incident-pill-capsule {
     min-width: 210px;
+    padding: 10px 12px;
   }
 
   .aurora-chat-panel {
-    height: 420px;
-    max-height: 65dvh;
-    border-radius: 20px;
+    height: 410px;
+    max-height: 62dvh;
+    border-radius: 18px;
   }
 
   .chat-panel-head {
-    padding: 14px 16px;
-  }
-
-  .chat-scroll-stream {
-    padding: 14px;
-  }
-
-  .chat-input-island {
-    padding: 10px 12px;
+    padding: 12px 14px;
     gap: 8px;
   }
 
-  .aurora-modal-backdrop {
+  .chat-scroll-stream {
     padding: 12px;
+    gap: 12px;
+  }
+
+  .chat-msg-bubble {
+    padding: 11px 14px;
+    font-size: 0.88rem;
+    border-radius: 16px;
+  }
+
+  .chat-msg-bubble.user {
+    max-width: 90%;
+  }
+
+  .chat-input-island {
+    padding: 10px;
+    gap: 8px;
+  }
+
+  .chat-input-island .pill-text-input {
+    padding: 10px 14px;
+  }
+
+  .aurora-modal-backdrop {
+    padding: 10px;
   }
 
   .aurora-modal-card {
     max-height: 90dvh;
-    border-radius: 20px;
+    border-radius: 18px;
+  }
+
+  .zoom-modal-head {
+    padding: 14px 16px;
+  }
+
+  .zoom-modal-title {
+    font-size: 0.95rem;
+  }
+
+  .zoom-modal-body {
+    padding: 14px;
+  }
+
+  .zoom-compare-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
   }
 
   .auth-page-shell,
   .legal-page-shell {
-    padding: 24px 16px 48px;
+    padding: 20px 16px 40px;
   }
 }

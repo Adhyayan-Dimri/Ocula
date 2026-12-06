@@ -1894,9 +1894,11 @@ export default function App() {
                   <div className="suggestion-icon-circle">
                     <Compass size={18} />
                   </div>
-                  <div className="suggestion-card-title">Perimeter Security Audit</div>
-                  <div className="suggestion-card-desc">
-                    Evaluate dwell time inside restricted boundaries with tripwire alerts.
+                  <div className="suggestion-card-text">
+                    <div className="suggestion-card-title">Perimeter Security Audit</div>
+                    <div className="suggestion-card-desc">
+                      Evaluate dwell time inside restricted boundaries with tripwire alerts.
+                    </div>
                   </div>
                 </button>
 
@@ -1909,9 +1911,11 @@ export default function App() {
                   <div className="suggestion-icon-circle">
                     <AlertTriangle size={18} />
                   </div>
-                  <div className="suggestion-card-title">Incident & Fall Detection</div>
-                  <div className="suggestion-card-desc">
-                    Track horizontal posture aspect ratios and sudden keypoint kinetic spikes.
+                  <div className="suggestion-card-text">
+                    <div className="suggestion-card-title">Incident & Fall Detection</div>
+                    <div className="suggestion-card-desc">
+                      Track horizontal posture aspect ratios and sudden keypoint kinetic spikes.
+                    </div>
                   </div>
                 </button>
 
@@ -1924,9 +1928,11 @@ export default function App() {
                   <div className="suggestion-icon-circle">
                     <Clock size={18} />
                   </div>
-                  <div className="suggestion-card-title">Chronological Intelligence</div>
-                  <div className="suggestion-card-desc">
-                    Extract timestamped event summaries and render zero re-inference TURBO heatmaps.
+                  <div className="suggestion-card-text">
+                    <div className="suggestion-card-title">Chronological Intelligence</div>
+                    <div className="suggestion-card-desc">
+                      Extract timestamped event summaries and render zero re-inference TURBO heatmaps.
+                    </div>
                   </div>
                 </button>
               </div>
@@ -2286,8 +2292,8 @@ export default function App() {
               className="aurora-modal-card"
               onClick={(e) => e.stopPropagation()}
             >
-              <div style={{ padding: '20px 24px', borderBottom: '1px solid var(--glass-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: '800', fontSize: '1.1rem' }}>
+              <div className="zoom-modal-head">
+                <div className="zoom-modal-title">
                   <ZoomIn size={18} color="#38bdf8" /> Kalman-Smoothed Zoom Inspector
                 </div>
                 <button className="fluid-pill-btn" onClick={() => setModalType(null)} style={{ padding: '6px 10px' }}>
@@ -2295,9 +2301,9 @@ export default function App() {
                 </button>
               </div>
 
-              <div style={{ padding: '24px', overflowY: 'auto', fontSize: '0.9rem', lineHeight: '1.65', color: '#cbd5e1' }}>
+              <div className="zoom-modal-body">
                 <div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px', marginBottom: '16px' }}>
+                  <div className="zoom-compare-grid">
                     <div>
                       <div style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: '600', marginBottom: '6px' }}>SOURCE FRAME (WIDE CCTV)</div>
                       <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px' }}>
