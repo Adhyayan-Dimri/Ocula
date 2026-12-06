@@ -642,20 +642,26 @@ export default function App() {
         const interpolated = (prevFrame.boxes || []).map((b) => {
           const cx1 = (b.nx1 + b.nx2) * 0.5;
           const cy1 = (b.ny1 + b.ny2) * 0.5;
+          const areaA = Math.max(1e-5, (b.nx2 - b.nx1) * (b.ny2 - b.ny1));
           let nb = nextById.get(b.id);
           if (nb) {
             const cxn = (nb.nx1 + nb.nx2) * 0.5;
             const cyn = (nb.ny1 + nb.ny2) * 0.5;
-            if (Math.hypot(cxn - cx1, cyn - cy1) > 0.24) {
+            const areaB = Math.max(1e-5, (nb.nx2 - nb.nx1) * (nb.ny2 - nb.ny1));
+            const areaRatio = areaB / areaA;
+            if (Math.hypot(cxn - cx1, cyn - cy1) > 0.16 || areaRatio < 0.55 || areaRatio > 1.8) {
               nb = null;
             }
           }
           if (!nb) {
-            let bestDist = 0.16;
+            let bestDist = 0.13;
             for (const cand of nextBoxes) {
               if ((cand.class_name || 'person') !== (b.class_name || 'person')) continue;
               const cx2 = (cand.nx1 + cand.nx2) * 0.5;
               const cy2 = (cand.ny1 + cand.ny2) * 0.5;
+              const areaC = Math.max(1e-5, (cand.nx2 - cand.nx1) * (cand.ny2 - cand.ny1));
+              const ar = areaC / areaA;
+              if (ar < 0.55 || ar > 1.8) continue;
               const dist = Math.hypot(cx2 - cx1, cy2 - cy1);
               if (dist < bestDist) {
                 bestDist = dist;
@@ -695,9 +701,9 @@ export default function App() {
         return;
       }
 
-      const stageEl = canvas.parentElement;
-      const stageW = stageEl ? stageEl.clientWidth : 640;
-      const stageH = stageEl ? stageEl.clientHeight : 360;
+      const canvasRect = canvas.getBoundingClientRect();
+      const stageW = canvasRect.width || (canvas.parentElement ? canvas.parentElement.clientWidth : 640);
+      const stageH = canvasRect.height || (canvas.parentElement ? canvas.parentElement.clientHeight : 360);
       const dpr = window.devicePixelRatio || 1;
       const targetW = Math.max(1, Math.round(stageW * dpr));
       const targetH = Math.max(1, Math.round(stageH * dpr));

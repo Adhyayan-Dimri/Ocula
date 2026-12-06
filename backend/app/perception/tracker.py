@@ -30,20 +30,27 @@ class SimpleTracker:
         assigned_det = set()
         assigned_track = set()
 
-        # Match existing tracks with detections (same class via IoU, then close-centroid fallback)
+        # Build candidate (track_id, d_idx) pairs ranked strictly by highest IoU / tight proximity
+        candidates = []
         for track_id, t_info in self.tracks.items():
-            best_score = -1.0
-            best_det_idx = -1
+            if t_info["lost"] > 2:
+                continue
             t_box = t_info["bbox"]
+            t_w = max(1.0, float(t_box[2] - t_box[0]))
+            t_h = max(1.0, float(t_box[3] - t_box[1]))
+            t_area = t_w * t_h
             t_cx = (t_box[0] + t_box[2]) * 0.5
             t_cy = (t_box[1] + t_box[3]) * 0.5
-            t_diag = max(40.0, float(np.hypot(t_box[2] - t_box[0], t_box[3] - t_box[1])))
+            t_diag = max(30.0, float(np.hypot(t_w, t_h)))
             t_cls = t_info.get("class_name", "person")
 
             for d_idx, box in enumerate(det_boxes):
-                if d_idx in assigned_det:
-                    continue
                 if detections[d_idx].get("class_name", "person") != t_cls:
+                    continue
+                d_w = max(1.0, float(box[2] - box[0]))
+                d_h = max(1.0, float(box[3] - box[1]))
+                area_ratio = (d_w * d_h) / t_area
+                if area_ratio < 0.40 or area_ratio > 2.5:
                     continue
                 iou = self._compute_iou(t_box, box)
                 if iou >= self.iou_threshold:
@@ -52,41 +59,45 @@ class SimpleTracker:
                     d_cx = (box[0] + box[2]) * 0.5
                     d_cy = (box[1] + box[3]) * 0.5
                     dist = float(np.hypot(d_cx - t_cx, d_cy - t_cy))
-                    if dist <= t_diag * 1.65:
-                        score = 0.5 * (1.0 - dist / (t_diag * 1.65))
+                    max_dist = t_diag * 0.72
+                    if dist <= max_dist:
+                        score = 0.6 * (1.0 - dist / max_dist)
                     else:
                         continue
-                if score > best_score:
-                    best_score = score
-                    best_det_idx = d_idx
+                candidates.append((score, track_id, d_idx))
 
-            if best_det_idx >= 0:
-                # Update matched track
-                matched_box = det_boxes[best_det_idx]
-                t_info["bbox"] = matched_box
-                t_info["lost"] = 0
-                t_info["last_seen"] = timestamp
-                t_info["dwell_time"] = timestamp - t_info["first_seen"]
-                t_info["trajectory"].append((
-                    (matched_box[0] + matched_box[2]) / 2,
-                    matched_box[3]  # foot point
-                ))
-                assigned_det.add(best_det_idx)
-                assigned_track.add(track_id)
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for score, track_id, d_idx in candidates:
+            if track_id in assigned_track or d_idx in assigned_det:
+                continue
+            t_info = self.tracks[track_id]
+            matched_box = det_boxes[d_idx]
+            t_info["bbox"] = matched_box
+            t_info["lost"] = 0
+            t_info["last_seen"] = timestamp
+            t_info["dwell_time"] = timestamp - t_info["first_seen"]
+            t_info["trajectory"].append((
+                (matched_box[0] + matched_box[2]) / 2,
+                matched_box[3]
+            ))
+            assigned_det.add(d_idx)
+            assigned_track.add(track_id)
 
-                active_tracked.append({
-                    "track_id": track_id,
-                    "x1": matched_box[0],
-                    "y1": matched_box[1],
-                    "x2": matched_box[2],
-                    "y2": matched_box[3],
-                    "class_name": detections[best_det_idx].get("class_name", "person"),
-                    "confidence": detections[best_det_idx].get("conf", 0.9),
-                    "dwell_time": t_info["dwell_time"],
-                    "foot_point": ((matched_box[0] + matched_box[2]) / 2, matched_box[3]),
-                    "trajectory": t_info["trajectory"]
-                })
-            else:
+            active_tracked.append({
+                "track_id": track_id,
+                "x1": matched_box[0],
+                "y1": matched_box[1],
+                "x2": matched_box[2],
+                "y2": matched_box[3],
+                "class_name": detections[d_idx].get("class_name", "person"),
+                "confidence": detections[d_idx].get("conf", 0.9),
+                "dwell_time": t_info["dwell_time"],
+                "foot_point": ((matched_box[0] + matched_box[2]) / 2, matched_box[3]),
+                "trajectory": t_info["trajectory"]
+            })
+
+        for track_id, t_info in self.tracks.items():
+            if track_id not in assigned_track:
                 t_info["lost"] += 1
 
         # Spawn new tracks for unmatched detections

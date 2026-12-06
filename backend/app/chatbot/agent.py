@@ -91,9 +91,10 @@ def _sample_video_frames(
         t_mid = duration * 0.5
         if primary_event and primary_event.get("category") != "normal":
             t_evt = (float(primary_event.get("t_start", 0.0)) + float(primary_event.get("t_end", duration))) * 0.5
-            sample_times = [max(0.0, duration * 0.15), max(0.0, min(duration, t_evt)), max(0.0, duration * 0.85)]
+            # Put peak incident frame FIRST so 1-image cloud VLM always sees the primary action
+            sample_times = [max(0.0, min(duration, t_evt)), max(0.0, duration * 0.2), max(0.0, duration * 0.8)]
         else:
-            sample_times = [max(0.0, duration * 0.2), t_mid, max(0.0, duration * 0.8)]
+            sample_times = [t_mid, max(0.0, duration * 0.2), max(0.0, duration * 0.8)]
     else:
         sample_times = [0.0]
 
@@ -291,7 +292,7 @@ class ConversationalAgent:
             )
             if counts["object_counts"]:
                 obj_txt = ", ".join(f"{k}: {v}" for k, v in counts["object_counts"].items())
-                lines.append(f"Confirmed Tracked Objects: {obj_txt}")
+                lines.append(f"Detector Object Hints (verify against visual frame): {obj_txt}")
         else:
             lines.append("Confirmed Unique People Count: no per-frame Parquet tracks stored yet.")
 

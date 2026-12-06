@@ -97,29 +97,55 @@ class ObjectDetector:
         # 2. General COCO surveillance objects: person + bags/vehicles
         has_person = False
         frame_area = float(max(1, w * h))
+        person_boxes = []
+        raw_non_person = []
         if self.yolo_model is not None:
             try:
-                imgsz = 640 if (not CLOUD_LITE or min(h, w) <= 280) else 384
+                imgsz = 640 if (not CLOUD_LITE or min(h, w) <= 280) else 416
                 yolo_kwargs = {"verbose": False, "conf": 0.22, "imgsz": imgsz, "rect": True, "classes": [0, 2, 3, 5, 7, 24, 26, 28]}
                 with self._lock:
                     results = self.yolo_model(frame, **yolo_kwargs)
+                min_other_conf = {
+                    2: 0.60,   # car
+                    3: 0.66,   # motorcycle (suppress chairs/tripods/fans)
+                    5: 0.62,   # bus
+                    7: 0.62,   # truck
+                    24: 0.56,  # backpack
+                    26: 0.58,  # handbag
+                    28: 0.58,  # suitcase (suppress crouching/lying people)
+                }
                 for r in results:
                     for box in r.boxes:
                         coords = box.xyxy[0].cpu().numpy()
                         conf = float(box.conf[0].cpu().numpy())
                         cls_id = int(box.cls[0].cpu().numpy())
                         cls_name = r.names[cls_id]
-                        if cls_id != 0 and conf < 0.35:
-                            continue
-                        if cls_id == 0:
-                            bw = max(0.0, float(coords[2] - coords[0]))
-                            bh = max(0.0, float(coords[3] - coords[1]))
-                            area_frac = (bw * bh) / frame_area
-                            # Drop tiny low-confidence sliver/corner ghosts while keeping larger prone subjects
-                            if conf < 0.45 and (area_frac < 0.008 or bh < 24.0):
+                        if cls_id != 0:
+                            if conf < min_other_conf.get(cls_id, 0.58):
                                 continue
-                            has_person = True
+                            raw_non_person.append((coords, conf, cls_id, cls_name))
+                            continue
+                        bw = max(0.0, float(coords[2] - coords[0]))
+                        bh = max(0.0, float(coords[3] - coords[1]))
+                        area_frac = (bw * bh) / frame_area
+                        if conf < 0.42 and (area_frac < 0.008 or bh < 22.0):
+                            continue
+                        has_person = True
+                        person_boxes.append((float(coords[0]), float(coords[1]), float(coords[2]), float(coords[3])))
                         append_box(coords[0], coords[1], coords[2], coords[3], conf, cls_id, cls_name, False)
+
+                # Drop non-person objects (like suitcase) whose center falls inside a detected person
+                for coords, conf, cls_id, cls_name in raw_non_person:
+                    ox1, oy1, ox2, oy2 = float(coords[0]), float(coords[1]), float(coords[2]), float(coords[3])
+                    ocx, ocy = (ox1 + ox2) * 0.5, (oy1 + oy2) * 0.5
+                    inside_person = False
+                    if cls_id in (24, 26, 28):
+                        for px1, py1, px2, py2 in person_boxes:
+                            if px1 <= ocx <= px2 and py1 <= ocy <= py2:
+                                inside_person = True
+                                break
+                    if not inside_person:
+                        append_box(ox1, oy1, ox2, oy2, conf, cls_id, cls_name, False)
             except Exception as e:
                 print(f"[Detector Error] {e}")
 

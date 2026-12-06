@@ -111,12 +111,12 @@ class VLMVerifier:
             "Answer the user's question directly and naturally in plain English sentences. "
             "Strict rules:\n"
             "1. Never use markdown bolding (**), headers (#), or robotic boilerplate reports.\n"
-            "2. Treat the Verified Tracking & Event Metrics below as authoritative for counts, "
-            "categories, confidence percentages, and timestamps—never invent higher person counts "
-            "or unlisted threats/weapons.\n"
-            "3. If video frames are attached, inspect them carefully to answer visual details "
-            "(clothing, posture, room layout, furniture, actions, object appearance).\n"
-            "4. Keep replies concise (1 to 4 sentences) and tailored strictly to what was asked."
+            "2. If video frames are attached, trust your OWN direct visual inspection of the images first "
+            "for people, exact clothing colors, objects, room furniture, postures, weapons, and actions—"
+            "never mention an object (like a motorcycle or bag) unless you actually see it clearly in the frame.\n"
+            "3. Use the Tracking & Event Metrics below for clip duration, incident classification, "
+            "confidence percentages, and exact event timestamps (t_start - t_end).\n"
+            "4. Keep replies accurate, grounded, and concise (1 to 4 sentences)."
         )
         user_msg = (
             f"{system_prompt}\n\n"

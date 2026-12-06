@@ -338,14 +338,14 @@ class SurveillanceThreatEngine:
         duration_sec = total_frames / max(1.0, fps)
         vid_key = video_id or Path(video_path).stem
 
-        # Sample cleanly (~1.8 FPS on Cloud Lite; ~6 FPS locally) so Render CPU responds quickly
+        # Sample cleanly (~3 FPS capped at 16 in Cloud Lite; ~6 FPS locally) for responsive box tracking
         if CLOUD_LITE:
-            target_samples = min(12, max(6, int(duration_sec * 1.8)))
+            target_samples = min(16, max(8, int(duration_sec * 3.0)))
         else:
             target_samples = min(140, max(12, int(duration_sec * 6.0)))
         step = max(1, total_frames // max(1, target_samples))
 
-        local_tracker = SimpleTracker(max_lost=6, iou_threshold=0.20)
+        local_tracker = SimpleTracker(max_lost=2, iou_threshold=0.22)
         timeline = []
         frame_tracks = []
 
