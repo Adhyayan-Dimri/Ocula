@@ -118,6 +118,9 @@ export default function App() {
   const [showBBoxes, setShowBBoxes] = useState(true);
   const [claheGrade, setClaheGrade] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isVideoBuffering, setIsVideoBuffering] = useState(false);
+  const [videoBufferPct, setVideoBufferPct] = useState(0);
+  const [uploadStage, setUploadStage] = useState({ active: false, phase: 'uploading', pct: 0, label: '' });
   const [liveCameraStatus, setLiveCameraStatus] = useState(null);
   const [cameraFacing, setCameraFacing] = useState('environment'); // 'environment' (rear) | 'user' (front)
 
@@ -161,6 +164,7 @@ export default function App() {
   const fileInputRef = useRef(null);
   const chatEndRef = useRef(null);
   const profileMenuRef = useRef(null);
+  const waitingTimerRef = useRef(null);
   const activeVideoIdRef = useRef(activeVideoId);
   activeVideoIdRef.current = activeVideoId;
   const authTokenRef = useRef(authToken);
@@ -608,6 +612,44 @@ export default function App() {
     };
   }, [activeSession?.id, activeVideoId, isWebcamActive, mediaType, videoSrc, videoTracks.length]);
 
+  // Track actual <video> readiness so initial load / remote stream buffering shows a sleek loading bar instead of a grey box
+  useEffect(() => {
+    if (waitingTimerRef.current) {
+      clearTimeout(waitingTimerRef.current);
+      waitingTimerRef.current = null;
+    }
+    if (!activeSession || mediaType !== 'video' || isWebcamActive) {
+      setIsVideoBuffering(false);
+      setVideoBufferPct(0);
+      return;
+    }
+    const videoEl = videoRef.current;
+    if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      setIsVideoBuffering(false);
+      setVideoBufferPct(100);
+    } else {
+      setIsVideoBuffering(true);
+      setVideoBufferPct((prev) => (prev > 12 && prev < 95 ? prev : 14));
+    }
+  }, [activeSession?.id, mediaType, isWebcamActive, videoSrc]);
+
+  // Animate smooth progress crawl while waiting on remote stream buffering or neural server processing
+  useEffect(() => {
+    if (!isUploading && !isVideoBuffering) return;
+    const id = setInterval(() => {
+      if (isUploading) {
+        setUploadStage((prev) => {
+          if (!prev.active || prev.phase !== 'analyzing' || prev.pct >= 93) return prev;
+          return { ...prev, pct: Math.min(93, prev.pct + 2.5) };
+        });
+      }
+      if (isVideoBuffering) {
+        setVideoBufferPct((prev) => (prev >= 88 ? prev : Math.min(88, Math.max(14, prev + 3.5))));
+      }
+    }, 260);
+    return () => clearInterval(id);
+  }, [isUploading, isVideoBuffering]);
+
   // Smooth auto-scroll to newest chat message or response
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -897,23 +939,49 @@ export default function App() {
 
     const formData = new FormData();
     formData.append("file", file);
+    setUploadStage({ active: true, phase: 'uploading', pct: 8, label: `Uploading ${file.name}...` });
 
     try {
-      const response = await fetch(`${API_BASE_URL}/api/upload`, {
-        method: 'POST',
-        body: formData
+      const uploadResponse = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `${API_BASE_URL}/api/upload`);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            const rawPct = Math.round((ev.loaded / ev.total) * 54);
+            setUploadStage({
+              active: true,
+              phase: rawPct >= 52 ? 'analyzing' : 'uploading',
+              pct: Math.max(10, Math.min(54, rawPct)),
+              label: rawPct >= 52 ? 'Running Neural Threat Engine & H.264 Sync...' : `Uploading ${file.name}...`,
+            });
+          }
+        };
+        xhr.upload.onload = () => {
+          setUploadStage({
+            active: true,
+            phase: 'analyzing',
+            pct: 58,
+            label: 'Running Neural Threat Engine & H.264 Sync...',
+          });
+        };
+        xhr.onload = () => {
+          let parsed = null;
+          try {
+            parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+          } catch {
+            parsed = null;
+          }
+          resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, result: parsed });
+        };
+        xhr.onerror = () => reject(new Error('Network error during upload'));
+        xhr.send(formData);
       });
 
-      const rawText = await response.text();
-      let result = null;
-      try {
-        result = rawText ? JSON.parse(rawText) : null;
-      } catch {
-        result = null;
-      }
+      const { ok, status, result } = uploadResponse;
 
-      if (!response.ok || !result) {
-        const errDetail = result?.detail || result?.message || `HTTP ${response.status}`;
+      if (!ok || !result) {
+        const errDetail = result?.detail || result?.message || `HTTP ${status}`;
+        setUploadStage({ active: false, phase: 'idle', pct: 0, label: '' });
         updateSession(targetSessionId, (prevSess) => ({
           isUploading: false,
           messages: [
@@ -927,6 +995,7 @@ export default function App() {
         return;
       }
 
+      setUploadStage({ active: false, phase: 'idle', pct: 100, label: '' });
       console.log("Analysis Result from Backend:", result);
 
       const patch = { isUploading: false, fallbackBlobUrl: localBlobUrl };
@@ -1890,12 +1959,38 @@ export default function App() {
                         <span>LIVE AI: {liveCameraStatus.label || liveCameraStatus.category} ({Math.round((liveCameraStatus.confidence || 0.85) * 100)}%)</span>
                       </div>
                     )}
-                    {isUploading && (
-                      <div className="video-upload-processing-overlay">
-                        <div className="aurora-pulse-spinner"></div>
-                        <div className="processing-badge">Neural Threat Engine Analyzing Stream...</div>
-                      </div>
-                    )}
+                    {(isUploading || (mediaType === 'video' && !isWebcamActive && isVideoBuffering)) && (() => {
+                      const pct = Math.min(99, Math.max(8, Math.round(
+                        isUploading ? (uploadStage.active ? uploadStage.pct : 45) : videoBufferPct
+                      )));
+                      const headline = isUploading
+                        ? (uploadStage.label || 'Neural Threat Engine Analyzing Stream...')
+                        : 'Loading Surveillance Stream...';
+                      const subtext = isUploading
+                        ? (uploadStage.phase === 'analyzing'
+                          ? 'Detecting entities, timeline threats & web-synced H.264 video'
+                          : 'Transferring media to Ocula inference pipeline')
+                        : 'Buffering HD video & synchronizing bounding-box tracks';
+                      return (
+                        <div className="video-stage-loading-hud" role="status" aria-live="polite">
+                          <div className="video-loading-card">
+                            <div className="video-loading-top">
+                              <div className="aurora-pulse-spinner"></div>
+                              <div className="video-loading-meta">
+                                <span className="video-loading-title">{headline}</span>
+                                <span className="video-loading-sub">{subtext}</span>
+                              </div>
+                              <span className="video-loading-pct">{pct}%</span>
+                            </div>
+                            <div className="video-loading-bar-track">
+                              <div className="video-loading-bar-fill" style={{ width: `${pct}%` }}>
+                                <div className="video-loading-bar-shimmer"></div>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
                     {mediaType === 'image' ? (
                       <img
                         src={resolveMediaUrl(annotatedImg || videoSrc || activeSession?.fallbackBlobUrl)}
@@ -1923,6 +2018,49 @@ export default function App() {
                           playsInline
                           preload="auto"
                           className="html5-video-player"
+                          onLoadStart={() => {
+                            if (isWebcamActive) return;
+                            setIsVideoBuffering(true);
+                            setVideoBufferPct((p) => (p > 12 && p < 95 ? p : 14));
+                          }}
+                          onLoadedMetadata={() => {
+                            if (isWebcamActive) return;
+                            setVideoBufferPct((p) => Math.max(p, 35));
+                          }}
+                          onProgress={(e) => {
+                            if (isWebcamActive) return;
+                            const v = e.currentTarget;
+                            if (v.duration > 0 && v.buffered.length > 0) {
+                              const end = v.buffered.end(v.buffered.length - 1);
+                              const bufPct = Math.round((end / v.duration) * 100);
+                              setVideoBufferPct((p) => Math.max(p, Math.min(96, bufPct)));
+                            }
+                          }}
+                          onWaiting={() => {
+                            if (isWebcamActive) return;
+                            if (waitingTimerRef.current) clearTimeout(waitingTimerRef.current);
+                            waitingTimerRef.current = setTimeout(() => {
+                              const v = videoRef.current;
+                              if (v && v.readyState < 3) {
+                                setIsVideoBuffering(true);
+                              }
+                            }, 200);
+                          }}
+                          onLoadedData={() => {
+                            if (waitingTimerRef.current) clearTimeout(waitingTimerRef.current);
+                            setIsVideoBuffering(false);
+                            setVideoBufferPct(100);
+                          }}
+                          onCanPlay={() => {
+                            if (waitingTimerRef.current) clearTimeout(waitingTimerRef.current);
+                            setIsVideoBuffering(false);
+                            setVideoBufferPct(100);
+                          }}
+                          onPlaying={() => {
+                            if (waitingTimerRef.current) clearTimeout(waitingTimerRef.current);
+                            setIsVideoBuffering(false);
+                            setVideoBufferPct(100);
+                          }}
                           onError={(e) => {
                             const rawFb = activeSession?.remoteVideoUrl || activeSession?.fallbackBlobUrl;
                             const fb = resolveMediaUrl(rawFb);
@@ -1931,6 +2069,9 @@ export default function App() {
                               e.currentTarget.src = fb;
                               e.currentTarget.load();
                               e.currentTarget.play().catch(() => {});
+                            } else {
+                              if (waitingTimerRef.current) clearTimeout(waitingTimerRef.current);
+                              setIsVideoBuffering(false);
                             }
                           }}
                         />
