@@ -103,9 +103,6 @@ class VLMVerifier:
         image_paths: Optional[List[str]] = None,
         max_tokens: int = 220,
     ) -> Optional[str]:
-        if not self.ensure_loaded():
-            return None
-
         valid_imgs = [p for p in (image_paths or []) if p and os.path.exists(p)]
         system_prompt = (
             "You are Ocula's grounded surveillance video analyst. "
@@ -125,6 +122,14 @@ class VLMVerifier:
             f"User Question: {query}\n"
             f"Answer:"
         )
+
+        if os.getenv("OCULA_CLOUD_LITE", "0") == "1":
+            cloud_ans = self._answer_cloud_vision_api(user_msg, valid_imgs)
+            return _strip_markdown(cloud_ans) if cloud_ans else None
+
+        if not self.ensure_loaded():
+            cloud_ans = self._answer_cloud_vision_api(user_msg, valid_imgs)
+            return _strip_markdown(cloud_ans) if cloud_ans else None
 
         try:
             from mlx_vlm import generate
@@ -159,6 +164,46 @@ class VLMVerifier:
         except Exception as e:
             print(f"[VLM Answer Error] {e}")
             return None
+
+    def _answer_cloud_vision_api(self, prompt_text: str, image_paths: List[str]) -> Optional[str]:
+        """Optional zero-RAM cloud Vision API (Gemini / OpenAI) when configured in Render env vars."""
+        import base64, json, urllib.request
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if gemini_key:
+            try:
+                parts = [{"text": prompt_text}]
+                for p in image_paths[:2]:
+                    with open(p, "rb") as f:
+                        parts.append({"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(f.read()).decode("ascii")}})
+                payload = json.dumps({"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.2, "maxOutputTokens": 240}}).encode()
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gemini_key}"
+                req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    body = json.loads(resp.read().decode())
+                text = body["candidates"][0]["content"]["parts"][0]["text"]
+                if text:
+                    return text.strip()
+            except Exception as e:
+                print(f"[Cloud Gemini VLM Warning] {e}")
+
+        openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+        if openai_key:
+            try:
+                content = [{"type": "text", "text": prompt_text}]
+                for p in image_paths[:2]:
+                    with open(p, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode("ascii")
+                    content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+                payload = json.dumps({"model": "gpt-4o-mini", "messages": [{"role": "user", "content": content}], "max_tokens": 220, "temperature": 0.2}).encode()
+                req = urllib.request.Request("https://api.openai.com/v1/chat/completions", data=payload, headers={"Content-Type": "application/json", "Authorization": f"Bearer {openai_key}"})
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    body = json.loads(resp.read().decode())
+                text = body["choices"][0]["message"]["content"]
+                if text:
+                    return text.strip()
+            except Exception as e:
+                print(f"[Cloud OpenAI VLM Warning] {e}")
+        return None
 
     def verify_event(
         self,

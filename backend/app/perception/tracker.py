@@ -52,8 +52,8 @@ class SimpleTracker:
                     d_cx = (box[0] + box[2]) * 0.5
                     d_cy = (box[1] + box[3]) * 0.5
                     dist = float(np.hypot(d_cx - t_cx, d_cy - t_cy))
-                    if dist <= t_diag * 1.1:
-                        score = 0.5 * (1.0 - dist / (t_diag * 1.1))
+                    if dist <= t_diag * 1.65:
+                        score = 0.5 * (1.0 - dist / (t_diag * 1.65))
                     else:
                         continue
                 if score > best_score:

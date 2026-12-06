@@ -37,6 +37,7 @@ const DEFAULT_PRIMARY_SESSION = {
   source: "Camera",
   mediaType: "video",
   videoSrc: "/demo_surveillance.mp4",
+  remoteVideoUrl: "/api/media/videos/demo_surveillance.mp4",
   annotatedImg: null,
   activeVideoId: "demo_surveillance",
   videoTracks: [],
@@ -162,6 +163,7 @@ export default function App() {
   const mediaStreamRef = useRef(null);
   const captureCanvasRef = useRef(null);
   const fileInputRef = useRef(null);
+  const chatEndRef = useRef(null);
   const profileMenuRef = useRef(null);
   const activeVideoIdRef = useRef(activeVideoId);
   activeVideoIdRef.current = activeVideoId;
@@ -504,39 +506,65 @@ export default function App() {
     }
     const targetSessionId = activeSession.id;
     const cleanName = videoSrc.split('/').pop().split('?')[0];
-    const vidStem = cleanName.replace(/\.[^/.]+$/, '');
+    const vidStem = activeVideoId || cleanName.replace(/\.[^/.]+$/, '');
     if (!vidStem) return;
     let cancelled = false;
-    fetch(`${API_BASE_URL}/api/tracks/${encodeURIComponent(vidStem)}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (cancelled || !data || !Array.isArray(data.frames) || data.frames.length === 0) return;
-        const patch = {
-          videoTracks: data.frames,
-        };
-        if (data.video_id) {
-          patch.activeVideoId = data.video_id;
-        }
-        if (data.frame_width && data.frame_height) {
-          patch.videoMeta = { width: data.frame_width, height: data.frame_height };
-        }
-        if (data.analysis) {
-          const ana = data.analysis;
-          patch.events = [{
-            event_id: `evt_${Date.now()}`,
-            category: ana.category,
-            t_start: ana.t_start || 0.0,
-            t_end: ana.t_end || 0.0,
-            confidence: ana.confidence,
-            severity: ana.severity,
-            summary: ana.summary,
-          }];
-        }
-        updateSession(targetSessionId, patch, { persist: false });
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [activeSession?.id, isWebcamActive, mediaType, videoSrc, videoTracks.length]);
+    let retryTimer = null;
+
+    const loadTracks = (attempt = 0) => {
+      fetch(`${API_BASE_URL}/api/tracks/${encodeURIComponent(vidStem)}`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (cancelled) return;
+          if (!data || !Array.isArray(data.frames) || data.frames.length === 0) {
+            if (attempt < 2) {
+              retryTimer = setTimeout(() => loadTracks(attempt + 1), 4000);
+            }
+            return;
+          }
+          const patch = {
+            videoTracks: data.frames,
+          };
+          if (data.video_id) {
+            patch.activeVideoId = data.video_id;
+          }
+          if (data.frame_width && data.frame_height) {
+            patch.videoMeta = { width: data.frame_width, height: data.frame_height };
+          }
+          if (data.analysis) {
+            const ana = data.analysis;
+            patch.events = [{
+              event_id: `evt_${Date.now()}`,
+              category: ana.category,
+              t_start: ana.t_start || 0.0,
+              t_end: ana.t_end || 0.0,
+              confidence: ana.confidence,
+              severity: ana.severity,
+              summary: ana.summary,
+            }];
+          } else if (Array.isArray(data.events) && data.events.length > 0) {
+            patch.events = data.events;
+          }
+          updateSession(targetSessionId, patch, { persist: false });
+        })
+        .catch(() => {
+          if (!cancelled && attempt < 2) {
+            retryTimer = setTimeout(() => loadTracks(attempt + 1), 4000);
+          }
+        });
+    };
+
+    loadTracks(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [activeSession?.id, activeVideoId, isWebcamActive, mediaType, videoSrc, videoTracks.length]);
+
+  // Smooth auto-scroll to newest chat message or response
+  useEffect(() => {
+    chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length, isQuerying, activeSessionId]);
 
   // Synchronized, Aspect-Ratio-Exact Canvas Bounding Box Painter
   useEffect(() => {
@@ -569,12 +597,28 @@ export default function App() {
         return { boxes: [], frameCat: 'normal', frameIsThreat: false };
       }
 
-      // Smooth linear interpolation between prevFrame and nextFrame for matching track IDs
+      // Smooth linear interpolation between prevFrame and nextFrame (by track ID, then nearest same-class fallback)
       if (prevFrame !== nextFrame && nextFrame.t > prevFrame.t && curTime >= prevFrame.t && curTime <= nextFrame.t && (nextFrame.t - prevFrame.t) <= maxGap) {
         const alpha = (curTime - prevFrame.t) / (nextFrame.t - prevFrame.t);
-        const nextById = new Map((nextFrame.boxes || []).map((b) => [b.id, b]));
+        const nextBoxes = nextFrame.boxes || [];
+        const nextById = new Map(nextBoxes.map((b) => [b.id, b]));
         const interpolated = (prevFrame.boxes || []).map((b) => {
-          const nb = nextById.get(b.id);
+          let nb = nextById.get(b.id);
+          if (!nb) {
+            const cx1 = (b.nx1 + b.nx2) * 0.5;
+            const cy1 = (b.ny1 + b.ny2) * 0.5;
+            let bestDist = 0.22;
+            for (const cand of nextBoxes) {
+              if ((cand.class_name || 'person') !== (b.class_name || 'person')) continue;
+              const cx2 = (cand.nx1 + cand.nx2) * 0.5;
+              const cy2 = (cand.ny1 + cand.ny2) * 0.5;
+              const dist = Math.hypot(cx2 - cx1, cy2 - cy1);
+              if (dist < bestDist) {
+                bestDist = dist;
+                nb = cand;
+              }
+            }
+          }
           if (!nb) return b;
           return {
             ...b,
@@ -1744,8 +1788,10 @@ export default function App() {
                           playsInline
                           className="html5-video-player"
                           onError={(e) => {
-                            const fb = activeSession?.remoteVideoUrl || activeSession?.fallbackBlobUrl;
-                            if (!isWebcamActive && fb && e.currentTarget.src !== fb) {
+                            const rawFb = activeSession?.remoteVideoUrl || activeSession?.fallbackBlobUrl;
+                            const fb = resolveMediaUrl(rawFb);
+                            if (!isWebcamActive && fb && e.currentTarget.src !== fb && !e.currentTarget.dataset.fbTried) {
+                              e.currentTarget.dataset.fbTried = '1';
                               e.currentTarget.src = fb;
                               e.currentTarget.load();
                               e.currentTarget.play().catch(() => {});
@@ -1916,9 +1962,10 @@ export default function App() {
                   {isQuerying && (
                     <div className="chat-msg-bubble bot" style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#38bdf8' }}>
                       <Activity size={14} />
-                      <span style={{ fontSize: '0.85rem' }}>Querying SQLite and LanceDB vector stores...</span>
+                      <span style={{ fontSize: '0.85rem' }}>Analyzing video telemetry &amp; frames...</span>
                     </div>
                   )}
+                  <div ref={chatEndRef} />
                 </div>
 
                 <div className="chat-input-island">

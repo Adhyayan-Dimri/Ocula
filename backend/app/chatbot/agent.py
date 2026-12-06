@@ -167,15 +167,117 @@ class ConversationalAgent:
         if ts is not None:
             return True
         visual_terms = (
-            "wear", "wearing", "shirt", "pants", "clothes", "clothing", "jacket", "color",
-            "room", "furniture", "chair", "bed", "table", "couch", "sofa", "floor", "door",
-            "window", "wall", "background", "environment", "setting", "inside", "outside",
-            "lighting", "dark", "bright", "holding", "carrying", "bag", "suitcase", "object",
-            "doing", "action", "posture", "standing", "sitting", "lying", "walking", "falling",
-            "looking", "face", "hair", "person", "describe", "explain", "why", "happening",
-            "happened", "see", "visible", "detail", "scene", "who", "where", "summar", "overview",
+            "wear", "wearing", "shirt", "pants", "trouser", "jeans", "clothes", "clothing",
+            "attire", "outfit", "jacket", "hoodie", "coat", "dress", "color", "colour",
+            "attacker", "suspect", "victim", "assailant", "room", "furniture", "chair",
+            "bed", "table", "couch", "sofa", "floor", "door", "window", "wall",
+            "background", "environment", "setting", "inside", "outside", "lighting",
+            "dark", "bright", "holding", "carrying", "bag", "suitcase", "object",
+            "doing", "action", "posture", "standing", "sitting", "lying", "walking",
+            "falling", "looking", "face", "hair", "person", "describe", "explain",
+            "why", "happening", "happened", "see", "visible", "detail", "scene",
+            "who", "where", "summar", "overview",
         )
         return any(w in q_lower for w in visual_terms)
+
+    def _classify_bgr_color(self, crop) -> str:
+        if crop is None or crop.size == 0:
+            return "indeterminate"
+        import numpy as np
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV).reshape(-1, 3)
+        med_h = float(np.median(hsv[:, 0]))
+        med_s = float(np.median(hsv[:, 1]))
+        med_v = float(np.median(hsv[:, 2]))
+        if med_v < 48:
+            return "black"
+        if med_s < 38:
+            if med_v < 95:
+                return "dark gray / charcoal"
+            if med_v < 175:
+                return "gray"
+            return "white / light"
+        if med_h < 10 or med_h >= 170:
+            return "dark red / maroon" if med_v < 115 else "red"
+        if med_h < 22:
+            return "brown / tan" if med_v < 135 else "orange"
+        if med_h < 35:
+            return "olive / beige" if med_v < 140 else "yellow"
+        if med_h < 85:
+            return "dark green" if med_v < 110 else "green"
+        if med_h < 130:
+            return "navy / dark blue" if med_v < 120 else "blue"
+        return "purple / violet"
+
+    def _inspect_visual_details(
+        self,
+        source_video_path: str,
+        video_id: str,
+        ts: Optional[float],
+        primary_event: Optional[Dict[str, Any]],
+        dur_s: float,
+    ) -> str:
+        if not source_video_path or not os.path.exists(source_video_path):
+            return ""
+        inspect_t = ts if ts is not None else (
+            float(primary_event["t_start"]) if primary_event and primary_event.get("category") != "normal" else max(0.0, dur_s * 0.5)
+        )
+        cap = cv2.VideoCapture(source_video_path)
+        if not cap.isOpened():
+            return ""
+        if Path(source_video_path).suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp", ".bmp"):
+            fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            target_idx = min(max(0, total - 1), int(round(inspect_t * fps))) if total > 0 else 0
+            cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
+        ret, frame = cap.read()
+        cap.release()
+        if not ret or frame is None:
+            return ""
+
+        fh, fw = frame.shape[:2]
+        mean_luma = float(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).mean())
+        luma_label = "low-light / dim" if mean_luma < 65 else ("brightly lit" if mean_luma > 180 else "moderately lit")
+
+        t_snap = tool_get_tracks_at(video_id, inspect_t, window_sec=max(2.5, dur_s))
+        boxes = t_snap.get("boxes", []) if t_snap.get("found") else []
+        people = [b for b in boxes if b.get("class_name", "person") == "person"]
+        people.sort(key=lambda b: (float(b.get("anomaly_weight", 0.0)) > 0.0, (float(b["x2"]) - float(b["x1"])) * (float(b["y2"]) - float(b["y1"]))), reverse=True)
+
+        if not people:
+            return f"Frame inspection around {inspect_t:.1f}s shows a {luma_label} scene (avg luma {mean_luma:.0f}/255), with no isolated full-body bounding box to sample clothing colors reliably."
+
+        desc_parts = []
+        for idx_p, p in enumerate(people[:2]):
+            rfw = float(p.get("fw") or fw)
+            rfh = float(p.get("fh") or fh)
+            sx = fw / max(1.0, rfw)
+            sy = fh / max(1.0, rfh)
+            x1 = max(0, min(fw - 2, int(float(p["x1"]) * sx)))
+            y1 = max(0, min(fh - 2, int(float(p["y1"]) * sy)))
+            x2 = max(x1 + 2, min(fw, int(float(p["x2"]) * sx)))
+            y2 = max(y1 + 2, min(fh, int(float(p["y2"]) * sy)))
+            bw = x2 - x1
+            bh = y2 - y1
+            ix1 = x1 + int(bw * 0.22)
+            ix2 = max(ix1 + 2, x2 - int(bw * 0.22))
+            upper_crop = frame[y1 + int(bh * 0.16): y1 + int(bh * 0.52), ix1:ix2]
+            lower_crop = frame[y1 + int(bh * 0.52): y1 + int(bh * 0.90), ix1:ix2]
+            top_color = self._classify_bgr_color(upper_crop)
+            bot_color = self._classify_bgr_color(lower_crop)
+            cx_norm = ((x1 + x2) * 0.5) / max(1.0, float(fw))
+            pos_txt = "left side" if cx_norm < 0.36 else ("right side" if cx_norm > 0.64 else "center")
+            ar = bw / max(1.0, float(bh))
+            stance = "lying horizontally" if ar >= 1.3 else ("crouching/leaning" if ar >= 0.8 else "upright/standing")
+            role = "primary actor / suspect" if float(p.get("anomaly_weight", 0.0)) > 0.0 else f"person #{idx_p + 1}"
+            desc_parts.append(
+                f"{role} (track #{int(p.get('track_id', idx_p + 1))}) on the {pos_txt}, {stance}, appears to wear a {top_color} top/upper garment and {bot_color} lower garment"
+            )
+
+        return (
+            f"Pixel appearance inspection at {t_snap.get('timestamp', round(inspect_t, 1))}s ({luma_label}, luma {mean_luma:.0f}/255): "
+            + "; ".join(desc_parts)
+            + "."
+        )
 
     def _build_structured_context(
         self,
@@ -421,8 +523,9 @@ class ConversationalAgent:
                     "tool_used": "query_events",
                 }
 
-        # 5. Local Qwen2.5-VL-3B-Instruct-4bit Vision + RAG Grounded Reasoning (skipped in Linux Cloud Lite mode)
-        wants_vision = (not CLOUD_LITE) and (not is_archive) and self._needs_visual_frames(q_lower, ts)
+        # 5. Vision-Language Grounded Reasoning (Local MLX Qwen2.5-VL OR Cloud Vision API if configured)
+        has_cloud_vlm_key = bool(os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip())
+        wants_vision = ((not CLOUD_LITE) or has_cloud_vlm_key) and (not is_archive) and self._needs_visual_frames(q_lower, ts)
         sampled_frames = (
             _sample_video_frames(source_video_path, video_id, target_ts=ts, primary_event=primary_event)
             if wants_vision
@@ -430,7 +533,7 @@ class ConversationalAgent:
         )
 
         llm_answer = None
-        if not CLOUD_LITE:
+        if (not CLOUD_LITE) or has_cloud_vlm_key:
             llm_answer = vlm_verifier.answer_grounded(
                 query=query,
                 structured_context=ctx["context_text"],
@@ -444,7 +547,7 @@ class ConversationalAgent:
                 "type": "event_detail" if (evt_out and not is_archive) else "text",
                 "event": evt_out if not is_archive else None,
                 "keyframe_url": _keyframe_url(evt_out.get("keyframe_path")) if (evt_out and ts is not None) else None,
-                "tool_used": "qwen2.5-vl-3b+rag" if is_archive else ("qwen2.5-vl-3b+vision" if sampled_frames else "qwen2.5-vl-3b"),
+                "tool_used": "cloud-vision+rag" if (CLOUD_LITE and has_cloud_vlm_key) else ("qwen2.5-vl-3b+rag" if is_archive else ("qwen2.5-vl-3b+vision" if sampled_frames else "qwen2.5-vl-3b")),
             }
 
         # 6. Structured Intent-Aware Synthesis (active in Cloud Lite mode & when local VLM is absent)
@@ -533,34 +636,21 @@ class ConversationalAgent:
                     "tool_used": "count_people",
                 }
 
-        if any(p in q_lower for p in ("light", "dark", "night", "bright", "quality", "clahe", "clear", "visible", "scene", "look", "wear", "clothing", "room", "environment", "object", "bag", "car", "vehicle", "weapon", "knife", "gun", "fire", "smoke")):
-            luma_note = ""
-            if source_video_path and os.path.exists(source_video_path):
-                cap = cv2.VideoCapture(source_video_path)
-                if cap.isOpened():
-                    ret, fr = cap.read()
-                    cap.release()
-                    if ret and fr is not None:
-                        mean_luma = float(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).mean())
-                        if mean_luma < 65:
-                            luma_note = f"Lighting is low/dim (avg luma {mean_luma:.0f}/255 — Low-Light CLAHE enhancement is recommended). "
-                        elif mean_luma > 185:
-                            luma_note = f"Scene illumination is high/bright (avg luma {mean_luma:.0f}/255). "
-                        else:
-                            luma_note = f"Lighting is balanced (avg luma {mean_luma:.0f}/255). "
+        if any(p in q_lower for p in ("wear", "shirt", "pants", "trouser", "jeans", "clothes", "clothing", "attire", "outfit", "jacket", "hoodie", "coat", "dress", "color", "colour", "attacker", "suspect", "victim", "assailant", "posture", "stance", "light", "dark", "night", "bright", "quality", "clahe", "clear", "visible", "scene", "look", "room", "environment", "object", "bag", "car", "vehicle", "weapon", "knife", "gun", "fire", "smoke")):
+            pixel_desc = self._inspect_visual_details(source_video_path, video_id, ts, primary_event, dur_s)
             obj_desc = ", ".join(f"{k}: {v}" for k, v in obj_map.items()) if obj_map else "no distinct tracked objects"
-            base = (
-                f"Visual telemetry for {video_id} ({dur_s}s): {luma_note}"
-                f"Detected tracks: {obj_desc}. "
-            )
+            base_parts = []
+            if pixel_desc:
+                base_parts.append(pixel_desc)
+            base_parts.append(f"Tracked objects across {video_id} ({dur_s}s): {obj_desc}.")
             if primary_event:
-                base += f"Overall classification: {_clean_label(primary_event['category'])} ({int(primary_event['confidence']*100)}% confidence)."
+                base_parts.append(f"Classification: {_clean_label(primary_event['category'])} ({int(primary_event['confidence']*100)}% confidence).")
             return {
-                "answer": base.strip(),
+                "answer": " ".join(base_parts),
                 "type": "event_detail" if primary_event else "text",
                 "event": primary_event,
                 "keyframe_url": _keyframe_url(primary_event.get("keyframe_path")) if primary_event else None,
-                "tool_used": "scene_inspection",
+                "tool_used": "pixel_visual_inspection",
             }
 
         if any(p in q_lower for p in ("summar", "overview", "chronolog", "timeline", "happen", "describ", "explain", "detail", "report", "what is", "what's")):

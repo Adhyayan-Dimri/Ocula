@@ -97,7 +97,8 @@ class ObjectDetector:
         frame_area = float(max(1, w * h))
         if self.yolo_model is not None:
             try:
-                yolo_kwargs = {"verbose": False, "conf": 0.22, "imgsz": 640, "rect": True, "classes": [0, 2, 3, 5, 7, 24, 26, 28]}
+                imgsz = 640 if (not CLOUD_LITE or min(h, w) <= 280) else 448
+                yolo_kwargs = {"verbose": False, "conf": 0.22, "imgsz": imgsz, "rect": True, "classes": [0, 2, 3, 5, 7, 24, 26, 28]}
                 results = self.yolo_model(frame, **yolo_kwargs)
                 for r in results:
                     for box in r.boxes:

@@ -36,6 +36,10 @@ dataset/
 storage_data/**
 !storage_data/
 !storage_data/demo_surveillance.mp4
+!storage_data/tracks/
+!storage_data/tracks/demo_surveillance_tracks.json
+!storage_data/keyframes/
+!storage_data/keyframes/demo_surveillance_peak.jpg
 backend/storage/
 *.log
 

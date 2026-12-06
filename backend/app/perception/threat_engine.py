@@ -321,14 +321,14 @@ class SurveillanceThreatEngine:
         duration_sec = total_frames / max(1.0, fps)
         vid_key = video_id or Path(video_path).stem
 
-        # Sample densely on local hardware; keep cloud inference responsive & under memory ceiling
+        # Sample smoothly (~2.5 FPS on Cloud Lite; ~6 FPS locally) while keeping CPU load bounded
         if CLOUD_LITE:
-            target_samples = min(14, max(6, int(duration_sec * 1.8)))
+            target_samples = min(18, max(8, int(duration_sec * 2.5)))
         else:
             target_samples = min(140, max(12, int(duration_sec * 6.0)))
         step = max(1, total_frames // max(1, target_samples))
 
-        local_tracker = SimpleTracker(max_lost=6, iou_threshold=0.25)
+        local_tracker = SimpleTracker(max_lost=6, iou_threshold=0.20)
         timeline = []
         frame_tracks = []
 
@@ -338,6 +338,7 @@ class SurveillanceThreatEngine:
         peak_timestamp = 0.0
         peak_detections = []
         threat_timestamps = []
+        last_pred = None
 
         frame_idx = 0
         sample_idx = 0
@@ -358,7 +359,12 @@ class SurveillanceThreatEngine:
 
             dets = detector.detect(frame)
             tracked = local_tracker.update(dets, cur_time)
-            pred = self.predict_frame(frame, detections=dets)
+            has_threat_obj = any(d.get("is_threat_obj") for d in dets)
+            if (not CLOUD_LITE) or (sample_idx % 2 == 0) or (last_pred is None) or has_threat_obj:
+                pred = dict(self.predict_frame(frame, detections=dets))
+                last_pred = pred
+            else:
+                pred = dict(last_pred)
             pred["timestamp"] = cur_time
             timeline.append(pred)
 

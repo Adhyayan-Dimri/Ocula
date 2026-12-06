@@ -231,6 +231,28 @@ def perception_pipeline_worker():
 @app.on_event("startup")
 def startup_event():
     init_db()
+    if not query_events_db(video_id="demo_surveillance", limit=1) and (STORAGE_DIR / "demo_surveillance.mp4").exists():
+        rows = track_logger.get_tracks_rows("demo_surveillance")
+        max_t = round(max((float(r.get("timestamp", 0.0)) for r in rows), default=5.1), 2)
+        threat_ts = [float(r["timestamp"]) for r in rows if float(r.get("anomaly_weight", 0.0)) > 0.0]
+        t_start = round(min(threat_ts), 2) if threat_ts else 0.0
+        t_end = round(max(threat_ts), 2) if threat_ts else max_t
+        cat = next((r.get("category") for r in rows if r.get("category") and r.get("category") != "normal"), "violence_fighting")
+        demo_evt = {
+            "event_id": "evt_demo_surveillance",
+            "video_id": "demo_surveillance",
+            "camera_id": "demo_feed",
+            "t_start": t_start,
+            "t_end": max(t_end, round(t_start + 1.0, 2)),
+            "category": cat,
+            "confidence": 0.95,
+            "severity": SEVERITY_LEVELS.get(cat, "critical" if cat == "violence_fighting" else "medium"),
+            "needs_review": True,
+            "summary": f"Detected {cat.replace('_', ' ').title()} spanning {t_start:.1f}s - {max(t_end, t_start + 1.0):.1f}s in primary surveillance feed.",
+            "bbox": [],
+            "keyframe_path": "/api/media/keyframes/demo_surveillance_peak.jpg",
+        }
+        save_event(demo_evt)
     vector_store.sync_from_sqlite(query_events_db(limit=100))
     if os.environ.get("OCULA_CLOUD_LITE", "0") != "1":
         vlm_verifier.warm_up_async()
@@ -711,7 +733,13 @@ def get_video_tracks(video_id: str):
                 "is_incident_actor": is_actor,
             })
         frames.append({"t": float(ts), "width": rfw, "height": rfh, "category": frame_cat, "is_threat": frame_threat, "boxes": boxes})
-    return {"video_id": safe_id, "frame_width": fw, "frame_height": fh, "frames": frames}
+    return {
+        "video_id": safe_id,
+        "frame_width": fw,
+        "frame_height": fh,
+        "frames": frames,
+        "events": query_events_db(video_id=safe_id, limit=10),
+    }
 
 @app.websocket("/ws/live")
 async def websocket_endpoint(websocket: WebSocket):
