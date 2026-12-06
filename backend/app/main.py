@@ -392,7 +392,12 @@ class ChatQueryRequest(BaseModel):
 @app.post("/api/chat")
 async def chat_query(req: ChatQueryRequest):
     vid = req.video_id
-    if not vid or vid.startswith("sess_") or vid in ("default_stream", "live_stream"):
+    if vid == "live_stream":
+        live_img = KEYFRAMES_DIR / "live_stream_latest.jpg"
+        src_path = str(live_img) if live_img.exists() else ""
+        return await asyncio.to_thread(chat_agent.answer_query, req.query, video_id="live_stream", source_video_path=src_path)
+
+    if not vid or vid.startswith("sess_") or vid == "default_stream":
         vid = current_video_id
     src_path = current_video_source
     if vid and (not src_path or Path(src_path).stem != vid):
@@ -745,6 +750,7 @@ def get_video_tracks(video_id: str):
 
 camera_tracker = SimpleTracker(max_lost=6, iou_threshold=0.20)
 _camera_lock = threading.Lock()
+_camera_streak = {"category": "normal", "count": 0}
 
 
 def _analyze_camera_frame_sync(frame: np.ndarray) -> Dict[str, Any]:
@@ -754,23 +760,44 @@ def _analyze_camera_frame_sync(frame: np.ndarray) -> Dict[str, Any]:
         frame = cv2.resize(frame, (640, max(1, int(frame.shape[0] * scale))))
     fh, fw = frame.shape[:2]
     dets = detector.detect(frame)
-    # Require >=2 frames / stronger confidence before calling live webcam a fall or threat
+
     with _camera_lock:
         tracked = camera_tracker.update(dets, time.time())
-        pred = threat_engine.predict_frame(frame, detections=dets)
-    if pred["is_threat"] and pred["category"] == "person_down" and float(pred["confidence"]) < 0.78:
-        pred = {
-            "category": "normal",
-            "label": "Normal Surveillance Activity",
-            "confidence": 0.85,
-            "severity": "low",
-            "is_threat": False,
-        }
+        pred = dict(threat_engine.predict_frame(frame, detections=dets))
+        has_real_weapon = any(d.get("is_threat_obj") and float(d.get("conf", 0.0)) >= 0.78 for d in dets)
+
+        # Suppress single-frame noise & unconfirmed weapon/fall false alarms on live mobile/webcam
+        if pred["is_threat"]:
+            if pred["category"] in ("weaponized", "hazard") and not has_real_weapon and float(pred["confidence"]) < 0.88:
+                pred = {"category": "normal", "label": "Normal Surveillance Activity", "confidence": 0.88, "severity": "low", "is_threat": False}
+            elif pred["category"] == "person_down" and float(pred["confidence"]) < 0.82:
+                pred = {"category": "normal", "label": "Normal Surveillance Activity", "confidence": 0.86, "severity": "low", "is_threat": False}
+
+        if pred["is_threat"]:
+            if _camera_streak["category"] == pred["category"]:
+                _camera_streak["count"] += 1
+            else:
+                _camera_streak["category"] = pred["category"]
+                _camera_streak["count"] = 1
+            if _camera_streak["count"] < 2 and not has_real_weapon:
+                pred = {"category": "normal", "label": "Normal Surveillance Activity", "confidence": 0.84, "severity": "low", "is_threat": False}
+        else:
+            _camera_streak["category"] = "normal"
+            _camera_streak["count"] = 0
+
+        # Save latest camera snapshot & rolling live tracks so conversational agent answers accurately on live_stream
+        live_jpg = KEYFRAMES_DIR / "live_stream_latest.jpg"
+        try:
+            cv2.imwrite(str(live_jpg), frame)
+        except Exception:
+            pass
+
     boxes_out = []
+    cam_rows = []
     for t in tracked:
         cls_n = t.get("class_name", "person")
-        is_tobj = cls_n in ("pistol", "knife", "fire", "smoke")
-        boxes_out.append({
+        is_tobj = cls_n in ("pistol", "knife", "fire", "smoke") and float(t.get("confidence", 0.0)) >= 0.78
+        box_entry = {
             "id": t["track_id"],
             "box": [t["x1"], t["y1"], t["x2"], t["y2"]],
             "nbox": [
@@ -790,13 +817,53 @@ def _analyze_camera_frame_sync(frame: np.ndarray) -> Dict[str, Any]:
             "category": pred["category"] if pred["is_threat"] else "normal",
             "is_threat_obj": is_tobj,
             "is_incident_actor": False,
-        })
+        }
+        boxes_out.append(box_entry)
+
     if pred["is_threat"]:
         threat_engine._tag_incident_actors(boxes_out, pred)
     for b in boxes_out:
         b["is_incident_actor"] = bool(b.get("is_incident_actor") or b.get("is_threat_obj"))
-    latency = round((time.time() - t0) * 1000.0, 1)
+        cam_rows.append({
+            "video_id": "live_stream",
+            "frame_idx": 0,
+            "timestamp": 0.0,
+            "track_id": b["id"],
+            "x1": b["box"][0],
+            "y1": b["box"][1],
+            "x2": b["box"][2],
+            "y2": b["box"][3],
+            "fw": fw,
+            "fh": fh,
+            "class_name": b["class_name"],
+            "confidence": b["conf"],
+            "anomaly_weight": float(pred["confidence"]) if b["is_incident_actor"] else 0.0,
+            "category": pred["category"] if b["is_incident_actor"] else "normal",
+        })
+
+    # Keep rolling live_stream state up to date for chat_agent queries
+    track_logger.clear_video("live_stream")
+    if cam_rows:
+        track_logger.buffer.extend(cam_rows)
+    delete_events_for_video("live_stream")
     people_cnt = sum(1 for b in boxes_out if b["class_name"] == "person")
+    obj_summary = ", ".join(sorted({b["class_name"] for b in boxes_out})) or "none"
+    save_event({
+        "event_id": "evt_live_stream",
+        "video_id": "live_stream",
+        "camera_id": "device_camera",
+        "t_start": 0.0,
+        "t_end": 0.0,
+        "category": pred["category"],
+        "confidence": float(pred["confidence"]),
+        "severity": pred["severity"],
+        "needs_review": bool(pred["is_threat"]),
+        "summary": f"Live Device Camera sees {people_cnt} person(s) and detected objects: {obj_summary}. Status: {pred['label']}.",
+        "bbox": [],
+        "keyframe_path": "/api/media/keyframes/live_stream_latest.jpg",
+    })
+
+    latency = round((time.time() - t0) * 1000.0, 1)
     return {
         "type": "TELEMETRY",
         "metrics": {

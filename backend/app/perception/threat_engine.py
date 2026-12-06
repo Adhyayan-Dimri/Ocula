@@ -129,10 +129,27 @@ class SurveillanceThreatEngine:
                 severities = self.metadata.get("severities", {})
                 normal_idx = self.classes.index("normal") if "normal" in self.classes else -1
                 normal_prob = float(probs[normal_idx]) if normal_idx >= 0 else 0.0
-                # Suppress ambiguous low-confidence non-normal guesses that close-set softmax produces on everyday scenes
-                if pred_class != "normal" and (conf < 0.58 or (conf - normal_prob) < 0.14):
+                fight_idx = self.classes.index("violence_fighting") if "violence_fighting" in self.classes else -1
+                fight_prob = float(probs[fight_idx]) if fight_idx >= 0 else 0.0
+                has_yolo_threat = bool(detections and any(d.get("is_threat_obj") for d in detections))
+
+                # Prevent closed-set false weapon/hazard alarms when no weapon/fire box was detected
+                if pred_class in ("weaponized", "hazard") and not has_yolo_threat and conf < 0.86:
+                    if fight_prob >= 0.35:
+                        pred_class = "violence_fighting"
+                        conf = fight_prob
+                    else:
+                        pred_class = "normal"
+                        conf = max(0.75, normal_prob)
+                # Catch genuine violence/fighting bursts even when close to normal on borderline short clips
+                elif pred_class == "normal" and fight_prob >= 0.42:
+                    pred_class = "violence_fighting"
+                    conf = fight_prob
+                # Suppress ultra-low generic noise on non-normal predictions
+                elif pred_class != "normal" and conf < 0.45:
                     pred_class = "normal"
-                    conf = max(0.58, normal_prob)
+                    conf = max(0.65, normal_prob)
+
                 res = {
                     "category": pred_class,
                     "label": labels.get(pred_class, pred_class.replace("_", " ").title()),
@@ -321,9 +338,9 @@ class SurveillanceThreatEngine:
         duration_sec = total_frames / max(1.0, fps)
         vid_key = video_id or Path(video_path).stem
 
-        # Sample cleanly (~2 FPS on Cloud Lite; ~6 FPS locally) so Render CPU completes fast
+        # Sample cleanly (~1.8 FPS on Cloud Lite; ~6 FPS locally) so Render CPU responds quickly
         if CLOUD_LITE:
-            target_samples = min(14, max(6, int(duration_sec * 2.0)))
+            target_samples = min(12, max(6, int(duration_sec * 1.8)))
         else:
             target_samples = min(140, max(12, int(duration_sec * 6.0)))
         step = max(1, total_frames // max(1, target_samples))
@@ -338,7 +355,6 @@ class SurveillanceThreatEngine:
         peak_timestamp = 0.0
         peak_detections = []
         threat_timestamps = []
-        last_pred = None
 
         frame_idx = 0
         sample_idx = 0
@@ -359,12 +375,7 @@ class SurveillanceThreatEngine:
 
             dets = detector.detect(frame)
             tracked = local_tracker.update(dets, cur_time)
-            has_threat_obj = any(d.get("is_threat_obj") for d in dets)
-            if (not CLOUD_LITE) or (sample_idx % 2 == 0) or (last_pred is None) or has_threat_obj:
-                pred = dict(self.predict_frame(frame, detections=dets))
-                last_pred = pred
-            else:
-                pred = dict(last_pred)
+            pred = dict(self.predict_frame(frame, detections=dets))
             pred["timestamp"] = cur_time
             timeline.append(pred)
 
@@ -447,9 +458,9 @@ class SurveillanceThreatEngine:
             cat_scores[c] = cat_scores.get(c, 0.0) + float(p.get("confidence", 0.5))
             cat_counts[c] = cat_counts.get(c, 0) + 1
 
-        min_support = 2 if len(frame_tracks) >= 6 else 1
-        has_strong_peak = any(float(p.get("confidence", 0.0)) >= 0.85 for p in threat_preds)
-        has_valid_obj = any(cnt >= 2 or obj_max_conf.get(cn, 0.0) >= 0.75 for cn, cnt in obj_frame_counts.items())
+        min_support = 2 if len(frame_tracks) >= 5 else 1
+        has_strong_peak = any(float(p.get("confidence", 0.0)) >= 0.70 for p in threat_preds)
+        has_valid_obj = any(cnt >= 2 or obj_max_conf.get(cn, 0.0) >= 0.78 for cn, cnt in obj_frame_counts.items())
         is_threat = len(threat_preds) >= min_support or has_strong_peak or has_valid_obj
 
         if is_threat and cat_scores:

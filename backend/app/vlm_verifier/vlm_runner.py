@@ -34,6 +34,7 @@ class VLMVerifier:
         self._lock = threading.Lock()
         self._loading = False
         self._load_error: Optional[str] = None
+        self._groq_models_cache: Optional[List[str]] = None
 
     def ensure_loaded(self) -> bool:
         if self.has_real_vlm and self.vlm_model is not None:
@@ -165,9 +166,104 @@ class VLMVerifier:
             print(f"[VLM Answer Error] {e}")
             return None
 
+    def _pick_groq_models(self, groq_key: str) -> tuple[Optional[str], str]:
+        """Discovers active Groq vision + text models dynamically and caches the list."""
+        import json, urllib.request
+        override = os.getenv("OCULA_GROQ_MODEL", "").strip()
+        if self._groq_models_cache is None:
+            try:
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/models",
+                    headers={"Authorization": f"Bearer {groq_key}"},
+                )
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode())
+                self._groq_models_cache = [m["id"] for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
+            except Exception as e:
+                print(f"[Groq Models List Warning] {e}")
+                self._groq_models_cache = []
+
+        ids = self._groq_models_cache or []
+        vision_candidates = [override] if override else [
+            "qwen/qwen3.8-27b",
+            "qwen/qwen3-vl-32b-instruct",
+            "meta-models/muse-spark-open",
+        ]
+        vision_model = None
+        if override:
+            vision_model = override
+        else:
+            for m in vision_candidates:
+                if m in ids:
+                    vision_model = m
+                    break
+            if not vision_model:
+                for m in ids:
+                    ml = m.lower()
+                    if any(k in ml for k in ("vl", "vision", "qwen3.8", "muse-spark")):
+                        vision_model = m
+                        break
+
+        text_model = "llama-3.3-70b-versatile" if ("llama-3.3-70b-versatile" in ids or not ids) else (
+            next((m for m in ids if "llama-3.3-70b" in m.lower() or "llama-3.1-8b" in m.lower()), ids[0])
+        )
+        return vision_model, text_model
+
     def _answer_cloud_vision_api(self, prompt_text: str, image_paths: List[str]) -> Optional[str]:
-        """Optional zero-RAM cloud Vision API (Gemini / OpenAI) when configured in Render env vars."""
+        """Zero-RAM Cloud Vision/LLM API (Groq online API first, with Gemini / OpenAI fallback)."""
         import base64, json, urllib.request
+
+        groq_key = os.getenv("GROQ_API_KEY", "").strip()
+        if groq_key:
+            vision_model, text_model = self._pick_groq_models(groq_key)
+            # 1. Try Groq multimodal vision model if frames are attached and a vision model is active
+            if image_paths and vision_model:
+                try:
+                    content = [{"type": "text", "text": prompt_text}]
+                    for p in image_paths[:2]:
+                        with open(p, "rb") as f:
+                            b64 = base64.b64encode(f.read()).decode("ascii")
+                        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+                    payload = json.dumps({
+                        "model": vision_model,
+                        "messages": [{"role": "user", "content": content}],
+                        "max_tokens": 240,
+                        "temperature": 0.2,
+                    }).encode()
+                    req = urllib.request.Request(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        data=payload,
+                        headers={"Content-Type": "application/json", "Authorization": f"Bearer {groq_key}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        body = json.loads(resp.read().decode())
+                    text = body["choices"][0]["message"]["content"]
+                    if text:
+                        return text.strip()
+                except Exception as e:
+                    print(f"[Groq Vision Warning ({vision_model})] {e}")
+
+            # 2. Fast Groq text reasoning fallback over full structured + pixel-appearance context
+            try:
+                payload = json.dumps({
+                    "model": text_model,
+                    "messages": [{"role": "user", "content": prompt_text}],
+                    "max_tokens": 240,
+                    "temperature": 0.2,
+                }).encode()
+                req = urllib.request.Request(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    data=payload,
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {groq_key}"},
+                )
+                with urllib.request.urlopen(req, timeout=12) as resp:
+                    body = json.loads(resp.read().decode())
+                text = body["choices"][0]["message"]["content"]
+                if text:
+                    return text.strip()
+            except Exception as e:
+                print(f"[Groq Text Warning ({text_model})] {e}")
+
         gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         if gemini_key:
             try:

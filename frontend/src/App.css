@@ -1405,6 +1405,39 @@ html, body {
   color: #fca5a5;
 }
 
+.stage-fullscreen-btn {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 9999px;
+  background: rgba(5, 8, 14, 0.78);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #f8fafc;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+  touch-action: manipulation;
+}
+
+.stage-fullscreen-btn:hover {
+  transform: scale(1.04);
+  border-color: #38bdf8;
+  background: rgba(15, 23, 42, 0.92);
+}
+
+.video-render-stage.uploading .stage-fullscreen-btn {
+  top: 56px;
+}
+
 .html5-video-player {
   display: block;
   width: 100%;

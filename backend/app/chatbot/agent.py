@@ -288,6 +288,7 @@ class ConversationalAgent:
         ts: Optional[float],
         include_archive_rag: bool,
         query: str,
+        source_video_path: str = "",
     ) -> Dict[str, Any]:
         summary_data = tool_video_summary(video_id)
         counts = tool_count_people(video_id)
@@ -295,6 +296,14 @@ class ConversationalAgent:
         lines = [f"Active Video ID: {video_id}"]
         if summary_data["duration_s"] > 0:
             lines.append(f"Analyzed Duration: {summary_data['duration_s']} seconds")
+
+        pixel_appearance = self._inspect_visual_details(
+            source_video_path=source_video_path,
+            video_id=video_id,
+            ts=ts,
+            primary_event=primary_event,
+            dur_s=summary_data["duration_s"],
+        ) if hasattr(self, "_inspect_visual_details") else ""
 
         if counts["has_tracks"]:
             lines.append(
@@ -355,6 +364,11 @@ class ConversationalAgent:
             else:
                 lines.append("Cross-Video LanceDB Archive Matches: none stored yet.")
 
+        if rag_hits and include_archive_rag:
+            pass
+        if pixel_appearance:
+            lines.append(pixel_appearance)
+
         return {
             "context_text": "\n".join(lines),
             "summary_data": summary_data,
@@ -362,6 +376,7 @@ class ConversationalAgent:
             "tracks_at": tracks_at,
             "near_events": near_events,
             "rag_hits": rag_hits,
+            "pixel_appearance": pixel_appearance,
         }
 
     def answer_query(self, query: str, video_id: str = "demo_stream", source_video_path: str = "") -> Dict[str, Any]:
@@ -448,6 +463,7 @@ class ConversationalAgent:
             ts=ts,
             include_archive_rag=is_archive,
             query=query,
+            source_video_path=source_video_path,
         )
 
         # 4. Pure Quantitative / Strict Numeric & Classification Fast-Paths (100% Exact)
@@ -523,8 +539,12 @@ class ConversationalAgent:
                     "tool_used": "query_events",
                 }
 
-        # 5. Vision-Language Grounded Reasoning (Local MLX Qwen2.5-VL OR Cloud Vision API if configured)
-        has_cloud_vlm_key = bool(os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip())
+        # 5. Vision-Language Grounded Reasoning (Local MLX Qwen2.5-VL offline OR Groq/Cloud API online)
+        has_cloud_vlm_key = bool(
+            os.getenv("GROQ_API_KEY", "").strip()
+            or os.getenv("GEMINI_API_KEY", "").strip()
+            or os.getenv("OPENAI_API_KEY", "").strip()
+        )
         wants_vision = ((not CLOUD_LITE) or has_cloud_vlm_key) and (not is_archive) and self._needs_visual_frames(q_lower, ts)
         sampled_frames = (
             _sample_video_frames(source_video_path, video_id, target_ts=ts, primary_event=primary_event)
@@ -547,7 +567,7 @@ class ConversationalAgent:
                 "type": "event_detail" if (evt_out and not is_archive) else "text",
                 "event": evt_out if not is_archive else None,
                 "keyframe_url": _keyframe_url(evt_out.get("keyframe_path")) if (evt_out and ts is not None) else None,
-                "tool_used": "cloud-vision+rag" if (CLOUD_LITE and has_cloud_vlm_key) else ("qwen2.5-vl-3b+rag" if is_archive else ("qwen2.5-vl-3b+vision" if sampled_frames else "qwen2.5-vl-3b")),
+                "tool_used": ("groq-cloud+vision" if os.getenv("GROQ_API_KEY", "").strip() else "cloud-vision+rag") if (CLOUD_LITE and has_cloud_vlm_key) else ("qwen2.5-vl-3b+rag" if is_archive else ("qwen2.5-vl-3b+vision" if sampled_frames else "qwen2.5-vl-3b")),
             }
 
         # 6. Structured Intent-Aware Synthesis (active in Cloud Lite mode & when local VLM is absent)
@@ -624,6 +644,23 @@ class ConversationalAgent:
                     "tool_used": "risk_assessment",
                 }
 
+        if any(p in q_lower for p in ("wear", "shirt", "pants", "trouser", "jeans", "clothes", "clothing", "attire", "outfit", "jacket", "hoodie", "coat", "dress", "color", "colour", "attacker", "suspect", "victim", "assailant", "posture", "stance", "light", "dark", "night", "bright", "quality", "clahe", "clear", "visible", "scene", "look", "room", "environment", "object", "bag", "car", "vehicle", "weapon", "knife", "gun", "fire", "smoke")):
+            pixel_desc = ctx.get("pixel_appearance") or self._inspect_visual_details(source_video_path, video_id, ts, primary_event, dur_s)
+            obj_desc = ", ".join(f"{k}: {v}" for k, v in obj_map.items()) if obj_map else "no distinct tracked objects"
+            base_parts = []
+            if pixel_desc:
+                base_parts.append(pixel_desc)
+            base_parts.append(f"Tracked objects across {video_id}: {obj_desc}.")
+            if primary_event:
+                base_parts.append(f"Classification: {_clean_label(primary_event['category'])} ({int(primary_event['confidence']*100)}% confidence).")
+            return {
+                "answer": " ".join(base_parts),
+                "type": "event_detail" if primary_event else "text",
+                "event": primary_event,
+                "keyframe_url": _keyframe_url(primary_event.get("keyframe_path")) if primary_event else None,
+                "tool_used": "pixel_visual_inspection",
+            }
+
         if any(p in q_lower for p in ("who", "people", "person", "crowd", "anyone", "alone")):
             if counts["has_tracks"]:
                 return {
@@ -635,23 +672,6 @@ class ConversationalAgent:
                     "data": counts,
                     "tool_used": "count_people",
                 }
-
-        if any(p in q_lower for p in ("wear", "shirt", "pants", "trouser", "jeans", "clothes", "clothing", "attire", "outfit", "jacket", "hoodie", "coat", "dress", "color", "colour", "attacker", "suspect", "victim", "assailant", "posture", "stance", "light", "dark", "night", "bright", "quality", "clahe", "clear", "visible", "scene", "look", "room", "environment", "object", "bag", "car", "vehicle", "weapon", "knife", "gun", "fire", "smoke")):
-            pixel_desc = self._inspect_visual_details(source_video_path, video_id, ts, primary_event, dur_s)
-            obj_desc = ", ".join(f"{k}: {v}" for k, v in obj_map.items()) if obj_map else "no distinct tracked objects"
-            base_parts = []
-            if pixel_desc:
-                base_parts.append(pixel_desc)
-            base_parts.append(f"Tracked objects across {video_id} ({dur_s}s): {obj_desc}.")
-            if primary_event:
-                base_parts.append(f"Classification: {_clean_label(primary_event['category'])} ({int(primary_event['confidence']*100)}% confidence).")
-            return {
-                "answer": " ".join(base_parts),
-                "type": "event_detail" if primary_event else "text",
-                "event": primary_event,
-                "keyframe_url": _keyframe_url(primary_event.get("keyframe_path")) if primary_event else None,
-                "tool_used": "pixel_visual_inspection",
-            }
 
         if any(p in q_lower for p in ("summar", "overview", "chronolog", "timeline", "happen", "describ", "explain", "detail", "report", "what is", "what's")):
             parts = []

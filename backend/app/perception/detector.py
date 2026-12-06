@@ -99,7 +99,7 @@ class ObjectDetector:
         frame_area = float(max(1, w * h))
         if self.yolo_model is not None:
             try:
-                imgsz = 640 if (not CLOUD_LITE or min(h, w) <= 280) else 416
+                imgsz = 640 if (not CLOUD_LITE or min(h, w) <= 280) else 384
                 yolo_kwargs = {"verbose": False, "conf": 0.22, "imgsz": imgsz, "rect": True, "classes": [0, 2, 3, 5, 7, 24, 26, 28]}
                 with self._lock:
                     results = self.yolo_model(frame, **yolo_kwargs)
@@ -127,24 +127,24 @@ class ObjectDetector:
         if self.threat_model is not None:
             try:
                 with self._lock:
-                    t_results = self.threat_model(frame, verbose=False, conf=0.45)
-                min_conf_map = {"pistol": 0.55, "knife": 0.55, "fire": 0.48, "smoke": 0.48}
+                    t_results = self.threat_model(frame, verbose=False, conf=0.55)
+                min_conf_map = {"pistol": 0.78, "knife": 0.78, "fire": 0.62, "smoke": 0.62}
                 for r in t_results:
                     for box in r.boxes:
                         coords = box.xyxy[0].cpu().numpy()
                         conf = float(box.conf[0].cpu().numpy())
                         cls_id = int(box.cls[0].cpu().numpy())
                         cls_name = r.names[cls_id]
-                        if conf < min_conf_map.get(cls_name, 0.52):
+                        if conf < min_conf_map.get(cls_name, 0.72):
                             continue
                         nw = max(0.0, (float(coords[2]) - float(coords[0])) / max(1, w))
                         nh = max(0.0, (float(coords[3]) - float(coords[1])) / max(1, h))
                         if cls_name in ("pistol", "knife"):
-                            # Reject wall-sized false boxes (tighter when people are in scene) and tall skinny strips
-                            max_area = 0.25 if has_person else 0.55
-                            if (nw * nh) > max_area and conf < 0.85:
+                            # Reject oversized slabs, head-top false positives, and tall skinny strips
+                            max_area = 0.16 if has_person else 0.30
+                            if (nw * nh) > max_area and conf < 0.90:
                                 continue
-                            if (nh > 0.52 and nw < 0.24) or (nh / max(nw, 1e-4) > 4.2 and conf < 0.80):
+                            if (nh > 0.48 and nw < 0.24) or (nh / max(nw, 1e-4) > 3.8 and conf < 0.88):
                                 continue
                         append_box(coords[0], coords[1], coords[2], coords[3], conf, cls_id, cls_name, True)
             except Exception as e:

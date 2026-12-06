@@ -1818,9 +1818,19 @@ export default function App() {
                 <div className="floating-aurora-video-card">
                   <div className="ambient-aurora-glow"></div>
                   
-                  <div ref={videoStageRef} className="video-render-stage" style={{
+                  <div ref={videoStageRef} className={`video-render-stage ${isUploading ? 'uploading' : ''}`} style={{
                     filter: claheGrade ? 'contrast(1.35) brightness(1.1) saturate(1.2)' : 'none'
                   }}>
+                    <button
+                      type="button"
+                      className="stage-fullscreen-btn"
+                      onClick={toggleStageFullscreen}
+                      aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                      title={isFullscreen ? 'Exit Fullscreen' : 'Fullscreen with Boxes'}
+                    >
+                      {isFullscreen ? <Minimize2 size={15} color="#38bdf8" /> : <Maximize2 size={15} color="#38bdf8" />}
+                      <span>{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
+                    </button>
                     {isWebcamActive && liveCameraStatus && (
                       <div className={`stage-live-badge ${liveCameraStatus.is_threat ? 'threat' : ''}`}>
                         <span>LIVE AI: {liveCameraStatus.label || liveCameraStatus.category} ({Math.round((liveCameraStatus.confidence || 0.85) * 100)}%)</span>
@@ -1857,6 +1867,7 @@ export default function App() {
                           loop={!isWebcamActive}
                           muted
                           playsInline
+                          preload="auto"
                           className="html5-video-player"
                           onError={(e) => {
                             const rawFb = activeSession?.remoteVideoUrl || activeSession?.fallbackBlobUrl;
