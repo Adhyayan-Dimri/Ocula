@@ -6,6 +6,7 @@ Combines:
 3. Trained 6-class Surveillance Threat Classifier (MobileNetV3-Large)
 """
 
+import gc
 import json
 from pathlib import Path
 from typing import Dict, Any, List
@@ -19,7 +20,15 @@ from PIL import Image
 
 from .detector import detector
 from .tracker import SimpleTracker
+from ..config import CLOUD_LITE
 from ..storage.parquet_logger import track_logger
+
+if CLOUD_LITE:
+    try:
+        torch.set_num_threads(1)
+        torch.set_grad_enabled(False)
+    except Exception:
+        pass
 
 DEVICE = torch.device(
     "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
@@ -48,7 +57,8 @@ class SurveillanceThreatEngine:
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ])
-        self._load_model()
+        if not CLOUD_LITE:
+            self._load_model()
 
     def _load_model(self):
         try:
@@ -92,7 +102,8 @@ class SurveillanceThreatEngine:
 
     def predict_frame(self, frame_bgr: np.ndarray, detections: List[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Classifies a single BGR frame and fuses spatial threat_yolo detections."""
-        self._load_model()
+        if not CLOUD_LITE:
+            self._load_model()
         if self.model is None or frame_bgr is None or frame_bgr.size == 0:
             res = {
                 "category": "normal",
@@ -228,6 +239,9 @@ class SurveillanceThreatEngine:
         frame = cv2.imread(image_path)
         if frame is None:
             raise ValueError(f"Could not open image file {image_path}")
+        if CLOUD_LITE and frame.shape[1] > 640:
+            scale = 640.0 / frame.shape[1]
+            frame = cv2.resize(frame, (640, max(1, int(frame.shape[0] * scale))))
 
         h, w = frame.shape[:2]
         detections = detector.detect(frame)
@@ -263,6 +277,9 @@ class SurveillanceThreatEngine:
         else:
             summary = f"Normal scene activity confirmed with {threat_info['confidence']*100:.1f}% confidence. Zero critical security anomalies detected across {person_count} person(s)."
 
+        if CLOUD_LITE:
+            gc.collect()
+
         return {
             "status": "success",
             "media_type": "image",
@@ -297,8 +314,11 @@ class SurveillanceThreatEngine:
         duration_sec = total_frames / max(1.0, fps)
         vid_key = video_id or Path(video_path).stem
 
-        # Sample densely (~5-8 FPS, capped at 140 samples) for smooth synchronized portal boxes
-        target_samples = min(140, max(12, int(duration_sec * 6.0)))
+        # Sample densely on local hardware; stay fast & memory-bounded in cloud lite mode
+        if CLOUD_LITE:
+            target_samples = min(24, max(8, int(duration_sec * 2.0)))
+        else:
+            target_samples = min(140, max(12, int(duration_sec * 6.0)))
         step = max(1, total_frames // max(1, target_samples))
 
         local_tracker = SimpleTracker(max_lost=6, iou_threshold=0.25)
@@ -319,6 +339,10 @@ class SurveillanceThreatEngine:
             ret, frame = cap.read()
             if not ret or frame is None:
                 break
+
+            if CLOUD_LITE and frame.shape[1] > 640:
+                scale = 640.0 / frame.shape[1]
+                frame = cv2.resize(frame, (640, max(1, int(frame.shape[0] * scale))))
 
             fh, fw = frame.shape[:2]
             width, height = fw, fh
@@ -476,6 +500,9 @@ class SurveillanceThreatEngine:
             summary = f"Detected {label} spanning {t_start:.1f}s - {t_end:.1f}s with {final_conf*100:.1f}% confidence. Peak intensity at {peak_timestamp:.1f}s involving {unique_people} tracked entity(ies)."
         else:
             summary = f"Normal surveillance footage verified across entire {duration_sec:.1f}s duration ({final_conf*100:.1f}% confidence). No physical altercations, weapons, or perimeter breaches observed."
+
+        if CLOUD_LITE:
+            gc.collect()
 
         return {
             "status": "success",

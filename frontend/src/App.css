@@ -1658,3 +1658,209 @@ html, body {
   flex-direction: column;
   overflow: hidden;
 }
+
+/* ========================================================================== */
+/* RESPONSIVE MOBILE & TABLET WORKSPACE                                       */
+/* ========================================================================== */
+@supports (height: 100dvh) {
+  .app-shell-aurora {
+    height: 100dvh;
+  }
+}
+
+.fluid-pill-btn,
+.pill-action-btn,
+.stitch-send-btn,
+.header-profile-pill,
+.stitch-hamburger-btn {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (max-width: 1024px) {
+  .aurora-workstation-layout {
+    grid-template-columns: 1fr;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+    padding: 14px 16px 28px;
+    gap: 16px;
+  }
+
+  .workstation-visual-stage {
+    overflow-y: visible;
+    padding-right: 0;
+  }
+
+  .aurora-chat-panel {
+    height: 460px;
+    max-height: 68dvh;
+  }
+
+  .stitch-suggestion-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+}
+
+@media (max-width: 640px) {
+  .stitch-top-header {
+    padding: 0 12px;
+    height: 56px;
+  }
+
+  .stitch-header-left {
+    gap: 8px;
+  }
+
+  .header-profile-pill {
+    max-width: 165px;
+    padding: 4px 10px 4px 5px;
+  }
+
+  .profile-pill-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .profile-popover-menu {
+    width: min(260px, calc(100vw - 24px));
+  }
+
+  .stitch-drawer-sidebar {
+    width: min(320px, 88vw);
+    padding: 18px 14px;
+  }
+
+  .stitch-home-container {
+    padding: 24px 14px 40px;
+    min-height: auto;
+    justify-content: flex-start;
+  }
+
+  .stitch-greeting-hero {
+    margin-bottom: 22px;
+  }
+
+  .stitch-headline-gradient {
+    font-size: 2.15rem;
+    margin-bottom: 8px;
+  }
+
+  .stitch-subheadline {
+    font-size: 1rem;
+  }
+
+  .stitch-prompt-island {
+    padding: 14px 14px 12px;
+    border-radius: 22px;
+    margin-bottom: 22px;
+  }
+
+  .stitch-prompt-textarea {
+    min-height: 70px;
+    font-size: 16px;
+  }
+
+  .stitch-prompt-toolbar {
+    align-items: flex-end;
+    gap: 10px;
+    padding-top: 12px;
+  }
+
+  .prompt-icon-group {
+    gap: 7px;
+  }
+
+  .fluid-pill-btn {
+    padding: 8px 11px;
+    font-size: 0.78rem;
+  }
+
+  .stitch-send-btn {
+    width: 42px;
+    height: 42px;
+    flex-shrink: 0;
+  }
+
+  .link-ingest-bar {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .pill-text-input,
+  .auth-input {
+    font-size: 16px;
+  }
+
+  .video-render-stage {
+    margin: 8px;
+    border-radius: 14px;
+    max-height: 60dvh;
+  }
+
+  .workstation-controls-island {
+    padding: 10px 10px 12px;
+    gap: 8px;
+  }
+
+  .pill-action-btn {
+    padding: 8px 11px;
+    font-size: 0.78rem;
+  }
+
+  .aurora-telemetry-row {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+  }
+
+  .telemetry-glass-tile {
+    padding: 12px 14px;
+  }
+
+  .tile-value {
+    font-size: 1.15rem;
+  }
+
+  .timeline-glass-card {
+    padding: 12px 14px;
+  }
+
+  .incident-pill-capsule {
+    min-width: 210px;
+  }
+
+  .aurora-chat-panel {
+    height: 420px;
+    max-height: 65dvh;
+    border-radius: 20px;
+  }
+
+  .chat-panel-head {
+    padding: 14px 16px;
+  }
+
+  .chat-scroll-stream {
+    padding: 14px;
+  }
+
+  .chat-input-island {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .aurora-modal-backdrop {
+    padding: 12px;
+  }
+
+  .aurora-modal-card {
+    max-height: 90dvh;
+    border-radius: 20px;
+  }
+
+  .auth-page-shell,
+  .legal-page-shell {
+    padding: 24px 16px 48px;
+  }
+}

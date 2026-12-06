@@ -1,4 +1,13 @@
-const rawApiUrl = (import.meta.env.VITE_API_URL || 'http://localhost:8000').trim().replace(/\/+$/, '');
+const sanitizeBaseUrl = (val) => {
+  let clean = (val || 'http://localhost:8000').trim().replace(/^['"]|['"]$/g, '').replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(clean)) {
+    const scheme = /^(localhost|127\.0\.0\.1)/i.test(clean) ? 'http://' : 'https://';
+    clean = `${scheme}${clean}`;
+  }
+  return clean;
+};
+
+const rawApiUrl = sanitizeBaseUrl(import.meta.env.VITE_API_URL);
 
 export const API_BASE_URL = rawApiUrl;
 export const WS_BASE_URL = rawApiUrl.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');

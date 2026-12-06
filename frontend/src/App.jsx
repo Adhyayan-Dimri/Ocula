@@ -26,7 +26,8 @@ import {
   ChevronDown,
   User,
   LogOut,
-  ArrowLeft
+  ArrowLeft,
+  RefreshCw
 } from 'lucide-react';
 
 const DEFAULT_PRIMARY_SESSION = {
@@ -122,6 +123,7 @@ export default function App() {
   const [liveTracks, setLiveTracks] = useState([]);
   const [showBBoxes, setShowBBoxes] = useState(true);
   const [claheGrade, setClaheGrade] = useState(false);
+  const [cameraFacing, setCameraFacing] = useState('environment'); // 'environment' (rear) | 'user' (front)
 
   // Home Prompt States
   const [homePrompt, setHomePrompt] = useState('');
@@ -157,6 +159,8 @@ export default function App() {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const wsRef = useRef(null);
+  const mediaStreamRef = useRef(null);
+  const captureCanvasRef = useRef(null);
   const fileInputRef = useRef(null);
   const profileMenuRef = useRef(null);
   const activeVideoIdRef = useRef(activeVideoId);
@@ -364,7 +368,24 @@ export default function App() {
     return newSess;
   };
 
+  const stopCameraStream = () => {
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+    if (videoRef.current && videoRef.current.srcObject) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopCameraStream();
+    };
+  }, []);
+
   const startNewAnalysis = () => {
+    stopCameraStream();
     setAccountView(null);
     setActiveSessionId(null);
     setLiveTracks([]);
@@ -379,6 +400,7 @@ export default function App() {
   };
 
   const selectSession = (sessionId) => {
+    stopCameraStream();
     setAccountView(null);
     setActiveSessionId(sessionId);
     setLiveTracks([]);
@@ -652,17 +674,43 @@ export default function App() {
     return () => cancelAnimationFrame(animId);
   }, [showBBoxes, activeSession, videoTracks, liveTracks, videoMeta, isWebcamActive]);
 
-  // Multi-Modal Video & Image Ingestion Handler (creates a dedicated isolated session)
-  const handleFileUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
+  // Live Mobile / Webcam Stream -> Push JPEG frames over WebSocket for real-time detections
+  useEffect(() => {
+    if (!isWebcamActive || !activeSessionId) return;
+    if (!captureCanvasRef.current) {
+      captureCanvasRef.current = document.createElement('canvas');
     }
 
+    const intervalId = setInterval(() => {
+      const videoEl = videoRef.current;
+      const ws = wsRef.current;
+      if (!videoEl || !ws || ws.readyState !== WebSocket.OPEN) return;
+      if (videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return;
+
+      const targetW = Math.min(480, videoEl.videoWidth);
+      const targetH = Math.max(1, Math.round((targetW / videoEl.videoWidth) * videoEl.videoHeight));
+      const offscreen = captureCanvasRef.current;
+      offscreen.width = targetW;
+      offscreen.height = targetH;
+      const ctx = offscreen.getContext('2d');
+      ctx.drawImage(videoEl, 0, 0, targetW, targetH);
+      const jpegData = offscreen.toDataURL('image/jpeg', 0.65);
+      try {
+        ws.send(JSON.stringify({ type: 'CLIENT_FRAME', data: jpegData }));
+      } catch {
+        // Ignore transient WS send errors when stream closes
+      }
+    }, 500);
+
+    return () => clearInterval(intervalId);
+  }, [isWebcamActive, activeSessionId]);
+
+  // Shared Upload & Neural Analysis helper (used by File Upload & Camera Snap & Analyze)
+  const analyzeSelectedFile = async (file) => {
+    if (!file) return;
+    stopCameraStream();
     setLiveTracks([]);
     const isImg = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|bmp)$/i.test(file.name);
-    const isDirectlyPlayable = /\.(mp4|webm|ogg)$/i.test(file.name);
     const localBlobUrl = URL.createObjectURL(file);
     let resolvedMediaType = isImg ? 'image' : 'video';
 
@@ -670,14 +718,15 @@ export default function App() {
       title: file.name,
       source: isImg ? "Uploaded Image" : "Uploaded Video",
       mediaType: resolvedMediaType,
-      videoSrc: (!isImg && isDirectlyPlayable) ? localBlobUrl : '',
+      videoSrc: isImg ? '' : localBlobUrl,
       annotatedImg: isImg ? localBlobUrl : null,
+      fallbackBlobUrl: localBlobUrl,
       activeVideoId: null,
       events: [],
       messages: [
         {
           sender: "bot",
-          text: `Analyzing ${file.name} with Ocula perception + Qwen2.5-VL. Ask about people counts, categories, visual details, timestamps, or heatmaps.`
+          text: `Uploading and analyzing ${file.name} with Ocula perception engine...`
         }
       ],
       isWebcamActive: false,
@@ -693,10 +742,33 @@ export default function App() {
         method: 'POST',
         body: formData
       });
-      const result = await response.json();
+
+      const rawText = await response.text();
+      let result = null;
+      try {
+        result = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        result = null;
+      }
+
+      if (!response.ok || !result) {
+        const errDetail = result?.detail || result?.message || `HTTP ${response.status}`;
+        updateSession(targetSessionId, (prevSess) => ({
+          isUploading: false,
+          messages: [
+            ...prevSess.messages,
+            {
+              sender: "bot",
+              text: `Backend analysis returned ${errDetail} (${API_BASE_URL}). Local preview remains active below; if Render Free just woke up or ran out of memory on a large video, retry with a shorter clip.`
+            }
+          ],
+        }), { persist: false });
+        return;
+      }
+
       console.log("Analysis Result from Backend:", result);
 
-      const patch = { isUploading: false };
+      const patch = { isUploading: false, fallbackBlobUrl: localBlobUrl };
       if (result.media_type) {
         resolvedMediaType = result.media_type;
         patch.mediaType = result.media_type;
@@ -712,7 +784,7 @@ export default function App() {
         }
 
         if (resolvedMediaType !== 'image' && (result.video_url || result.relative_url)) {
-          patch.videoSrc = result.video_url || result.relative_url;
+          patch.videoSrc = resolveMediaUrl(result.video_url || result.relative_url);
         }
 
         if (Array.isArray(ana.frame_tracks)) {
@@ -756,7 +828,16 @@ export default function App() {
       }
     } catch (err) {
       console.warn("Backend offline or upload handled locally:", err);
-      updateSession(targetSessionId, { isUploading: false });
+      updateSession(targetSessionId, (prevSess) => ({
+        isUploading: false,
+        messages: [
+          ...prevSess.messages,
+          {
+            sender: "bot",
+            text: `Could not reach analysis backend at ${API_BASE_URL} (${err.message || 'network timeout'}). Local media preview remains active; if your backend is waking from sleep, wait ~30s and retry.`
+          }
+        ],
+      }), { persist: false });
     } finally {
       if (resolvedMediaType !== 'image') {
         setTimeout(() => {
@@ -767,6 +848,16 @@ export default function App() {
         }, 150);
       }
     }
+  };
+
+  // Multi-Modal Video & Image Ingestion Handler (creates a dedicated isolated session)
+  const handleFileUpload = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+    await analyzeSelectedFile(file);
   };
 
   // Launch from Link
@@ -797,27 +888,86 @@ export default function App() {
     }
   };
 
-  // Launch from Device Camera
-  const handleWebcamLaunch = async () => {
+  // Launch or Switch Device Camera (Supports both Front 'user' and Rear 'environment' lenses)
+  const handleWebcamLaunch = async (requestedFacing = cameraFacing, options = {}) => {
+    const { reuseSession = false } = options;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      alert("Camera API requires HTTPS or localhost in this browser.");
+      return;
+    }
+
+    stopCameraStream();
+
+    let stream = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: requestedFacing },
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false,
+      });
+    } catch {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      } catch (err) {
+        alert("Camera input unavailable: " + err.message);
+        return;
+      }
+    }
+
+    mediaStreamRef.current = stream;
+    setCameraFacing(requestedFacing);
+    const lensLabel = requestedFacing === 'user' ? 'Front' : 'Rear';
+
+    if (reuseSession && activeSessionId) {
+      updateSession(activeSessionId, {
+        title: `Device Camera (${lensLabel})`,
+        isWebcamActive: true,
+      }, { persist: false });
+    } else {
       createNewSession({
-        title: "Device Camera Stream",
+        title: `Device Camera (${lensLabel})`,
         source: "Camera",
         mediaType: "video",
         videoSrc: "",
         activeVideoId: "live_stream",
         isWebcamActive: true,
+        messages: [
+          {
+            sender: "bot",
+            text: `${lensLabel} camera active. Live detections stream when WebSocket is connected, or tap "Snap & Analyze" anytime for an instant neural snapshot.`
+          }
+        ],
       });
-      setTimeout(() => {
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => {});
-        }
-      }, 50);
-    } catch (err) {
-      alert("Camera input unavailable: " + err.message);
     }
+
+    setTimeout(() => {
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        videoRef.current.play().catch(() => {});
+      }
+    }, 60);
+  };
+
+  const handleToggleCameraFacing = () => {
+    const nextFacing = cameraFacing === 'environment' ? 'user' : 'environment';
+    handleWebcamLaunch(nextFacing, { reuseSession: true });
+  };
+
+  const handleCaptureCameraFrame = () => {
+    const videoEl = videoRef.current;
+    if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return;
+    const snapCanvas = document.createElement('canvas');
+    snapCanvas.width = videoEl.videoWidth;
+    snapCanvas.height = videoEl.videoHeight;
+    snapCanvas.getContext('2d').drawImage(videoEl, 0, 0, snapCanvas.width, snapCanvas.height);
+    snapCanvas.toBlob((blob) => {
+      if (!blob) return;
+      const snapFile = new File([blob], `camera_${cameraFacing}_${Date.now()}.jpg`, { type: 'image/jpeg' });
+      analyzeSelectedFile(snapFile);
+    }, 'image/jpeg', 0.9);
   };
 
   // Conversational Query Execution (scoped strictly to the active session)
@@ -1459,9 +1609,14 @@ export default function App() {
                       <span>Stream Link</span>
                     </button>
 
-                    <button className="fluid-pill-btn" onClick={handleWebcamLaunch}>
+                    <button className="fluid-pill-btn" onClick={() => handleWebcamLaunch('environment')}>
                       <Camera size={14} color="#38bdf8" />
-                      <span>Device Camera</span>
+                      <span>Rear Cam</span>
+                    </button>
+
+                    <button className="fluid-pill-btn" onClick={() => handleWebcamLaunch('user')}>
+                      <RefreshCw size={14} color="#10b981" />
+                      <span>Front Cam</span>
                     </button>
                   </div>
 
@@ -1556,24 +1711,38 @@ export default function App() {
                     )}
                     {mediaType === 'image' ? (
                       <img
-                        src={resolveMediaUrl(annotatedImg || videoSrc)}
+                        src={resolveMediaUrl(annotatedImg || videoSrc || activeSession?.fallbackBlobUrl)}
                         alt="Uploaded Surveillance Frame"
                         className="html5-video-player"
                         style={{ objectFit: 'contain', width: '100%', height: '100%' }}
+                        onError={(e) => {
+                          const fb = activeSession?.fallbackBlobUrl;
+                          if (fb && e.currentTarget.src !== fb) {
+                            e.currentTarget.src = fb;
+                          }
+                        }}
                       />
                     ) : (
                       <>
                         <video
                           ref={videoRef}
-                          key={`${activeSessionId || 'home'}_${videoSrc}`}
-                          src={isWebcamActive ? undefined : (videoSrc && (videoSrc.startsWith('/api/') || /^https?:\/\//i.test(videoSrc)) ? resolveMediaUrl(videoSrc) : videoSrc)}
+                          key={`${activeSessionId || 'home'}_${isWebcamActive ? 'cam' : videoSrc}`}
+                          src={isWebcamActive ? undefined : resolveMediaUrl(videoSrc || activeSession?.fallbackBlobUrl)}
                           poster={annotatedImg ? resolveMediaUrl(annotatedImg) : undefined}
-                          controls
+                          controls={!isWebcamActive}
                           autoPlay
-                          loop
+                          loop={!isWebcamActive}
                           muted
                           playsInline
                           className="html5-video-player"
+                          onError={(e) => {
+                            const fb = activeSession?.fallbackBlobUrl;
+                            if (!isWebcamActive && fb && e.currentTarget.src !== fb) {
+                              e.currentTarget.src = fb;
+                              e.currentTarget.load();
+                              e.currentTarget.play().catch(() => {});
+                            }
+                          }}
                         />
                         <canvas
                           ref={canvasRef}
@@ -1587,6 +1756,34 @@ export default function App() {
 
                   {/* Workstation Controls Island */}
                   <div className="workstation-controls-island">
+                    {isWebcamActive && (
+                      <>
+                        <button
+                          className="pill-action-btn active"
+                          onClick={handleToggleCameraFacing}
+                        >
+                          <RefreshCw size={14} /> {cameraFacing === 'environment' ? 'Switch to Front' : 'Switch to Rear'}
+                        </button>
+                        <button
+                          className="pill-action-btn"
+                          onClick={handleCaptureCameraFrame}
+                        >
+                          <Camera size={14} color="#10b981" /> Snap &amp; Analyze
+                        </button>
+                        <button
+                          className="pill-action-btn"
+                          onClick={() => {
+                            stopCameraStream();
+                            if (activeSessionId) {
+                              updateSession(activeSessionId, { isWebcamActive: false }, { persist: false });
+                            }
+                          }}
+                        >
+                          <X size={14} color="#f87171" /> Stop Camera
+                        </button>
+                      </>
+                    )}
+
                     <button
                       className={`pill-action-btn ${showBBoxes ? 'active' : ''}`}
                       onClick={() => setShowBBoxes(!showBBoxes)}

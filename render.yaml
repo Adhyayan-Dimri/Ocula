@@ -11,6 +11,8 @@ services:
         value: 3.11.9
       - key: OCULA_CLOUD_LITE
         value: "1"
+      - key: MALLOC_ARENA_MAX
+        value: "2"
       - key: YOLO_CONFIG_DIR
         value: /tmp/Ultralytics
       - key: HF_HUB_DISABLE_XET

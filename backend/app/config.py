@@ -2,6 +2,12 @@ import os
 import platform
 from pathlib import Path
 
+CLOUD_LITE = os.environ.get("OCULA_CLOUD_LITE", "").lower() in ("1", "true", "yes")
+if CLOUD_LITE:
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("MKL_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 STORAGE_DIR = BASE_DIR / "storage_data"
 KEYFRAMES_DIR = STORAGE_DIR / "keyframes"

@@ -1,8 +1,7 @@
 import os
 from pathlib import Path
 from typing import List, Dict, Any
-import pandas as pd
-from ..config import PARQUET_DIR
+from ..config import PARQUET_DIR, CLOUD_LITE
 
 class TrackLogger:
     def __init__(self):
@@ -35,6 +34,9 @@ class TrackLogger:
             parquet_path.unlink()
 
     def flush(self, video_id: str):
+        if CLOUD_LITE:
+            return None
+        import pandas as pd
         rows = [r for r in self.buffer if r.get("video_id") == video_id]
         self.buffer = [r for r in self.buffer if r.get("video_id") != video_id]
         if not rows:
@@ -44,7 +46,8 @@ class TrackLogger:
         df.to_parquet(str(parquet_path), index=False)
         return str(parquet_path)
 
-    def get_tracks_dataframe(self, video_id: str) -> pd.DataFrame:
+    def get_tracks_dataframe(self, video_id: str):
+        import pandas as pd
         parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
         if parquet_path.exists():
             return pd.read_parquet(str(parquet_path))

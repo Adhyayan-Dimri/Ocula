@@ -1,16 +1,19 @@
 import os
 from typing import List, Dict, Any, Optional
 import numpy as np
-from ..config import LANCEDB_PATH
+from ..config import LANCEDB_PATH, CLOUD_LITE
 
 os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
-try:
-    import lancedb
-    import pyarrow as pa
-    HAS_LANCEDB = True
-except ImportError:
+if CLOUD_LITE:
     HAS_LANCEDB = False
+else:
+    try:
+        import lancedb
+        import pyarrow as pa
+        HAS_LANCEDB = True
+    except ImportError:
+        HAS_LANCEDB = False
 
 
 class LightweightEmbedding:

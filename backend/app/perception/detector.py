@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import List, Dict, Any
 import cv2
 import numpy as np
-from ..config import HARDWARE_PROFILE
+from ..config import HARDWARE_PROFILE, CLOUD_LITE
 
 CURRENT_DIR = Path(__file__).resolve().parent
 BASE_DIR = CURRENT_DIR.parent.parent.parent
@@ -19,9 +19,14 @@ class ObjectDetector:
         self.yolo_model = None
         self.threat_model = None
         self._threat_mtime = 0.0
-        self._init_model()
+        self._model_initialized = False
+        if not CLOUD_LITE:
+            self._init_model()
 
     def _init_model(self):
+        if self._model_initialized and self.yolo_model is not None:
+            return
+        self._model_initialized = True
         try:
             from ultralytics import YOLO
             coco_src = str(COCO_YOLO_PATH) if COCO_YOLO_PATH.exists() else "yolo11n.pt"
@@ -31,9 +36,12 @@ class ObjectDetector:
             print(f"[Perception Notice] Ultralytics COCO YOLO not initialized ({e}). Using OpenCV fallback.")
             self.yolo_model = None
 
-        self._maybe_load_threat_model()
+        if not CLOUD_LITE:
+            self._maybe_load_threat_model()
 
     def _maybe_load_threat_model(self):
+        if CLOUD_LITE:
+            return
         if not THREAT_YOLO_PATH.exists():
             return
         try:
@@ -55,7 +63,10 @@ class ObjectDetector:
         if frame is None or frame.size == 0:
             return []
 
-        self._maybe_load_threat_model()
+        if CLOUD_LITE and not self._model_initialized:
+            self._init_model()
+        else:
+            self._maybe_load_threat_model()
         h, w = frame.shape[:2]
         detections: List[Dict[str, Any]] = []
 
@@ -86,7 +97,10 @@ class ObjectDetector:
         frame_area = float(max(1, w * h))
         if self.yolo_model is not None:
             try:
-                results = self.yolo_model(frame, verbose=False, conf=0.25, classes=[0, 2, 3, 5, 7, 24, 26, 28])
+                yolo_kwargs = {"verbose": False, "conf": 0.25, "classes": [0, 2, 3, 5, 7, 24, 26, 28]}
+                if CLOUD_LITE:
+                    yolo_kwargs["imgsz"] = 320
+                results = self.yolo_model(frame, **yolo_kwargs)
                 for r in results:
                     for box in r.boxes:
                         coords = box.xyxy[0].cpu().numpy()

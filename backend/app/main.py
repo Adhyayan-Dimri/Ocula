@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from .config import (
-    BASE_DIR, HARDWARE_PROFILE, STORAGE_DIR, KEYFRAMES_DIR, HEATMAPS_DIR, ZOOMS_DIR,
+    BASE_DIR, CLOUD_LITE, HARDWARE_PROFILE, STORAGE_DIR, KEYFRAMES_DIR, HEATMAPS_DIR, ZOOMS_DIR,
     PARQUET_DIR, SEVERITY_LEVELS
 )
 from .storage.db import (
@@ -388,6 +388,42 @@ def chat_query(req: ChatQueryRequest):
     response = chat_agent.answer_query(req.query, video_id=vid, source_video_path=src_path)
     return response
 
+def _transcode_video_for_web(target_path: Path, safe_name: str):
+    """Ensure uploaded footage is a browser-playable MP4 without spiking memory in Cloud Lite mode."""
+    ext = target_path.suffix.lower()
+    if CLOUD_LITE and ext == ".mp4":
+        cap = cv2.VideoCapture(str(target_path))
+        ok = cap.isOpened()
+        if ok:
+            ret, frame = cap.read()
+            ok = bool(ret and frame is not None)
+        cap.release()
+        if ok:
+            return safe_name, target_path
+
+    mp4_name = Path(safe_name).stem + "_h264.mp4"
+    dest_mp4 = STORAGE_DIR / mp4_name
+    try:
+        import subprocess, imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [
+            ffmpeg_exe, "-y", "-i", str(target_path),
+            "-c:v", "libx264", "-preset", "ultrafast",
+        ]
+        if CLOUD_LITE:
+            cmd.extend(["-threads", "1", "-vf", "scale='min(640,iw)':-2"])
+        cmd.extend([
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            "-an", str(dest_mp4)
+        ])
+        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode == 0 and dest_mp4.exists() and dest_mp4.stat().st_size > 0:
+            return mp4_name, dest_mp4
+    except Exception as e:
+        print(f"[FFmpeg Transcode Exception] {e}")
+    return safe_name, target_path
+
+
 @app.post("/api/upload")
 async def upload_video(request: Request, file: UploadFile = File(...)):
     global current_video_id, current_video_source, tracker
@@ -397,28 +433,29 @@ async def upload_video(request: Request, file: UploadFile = File(...)):
     safe_name = re.sub(r'[#?&%\s]+', '_', file.filename or 'upload.bin')
     target_path = STORAGE_DIR / safe_name
     with open(target_path, "wb") as f:
-        content = await file.read()
-        f.write(content)
+        while chunk := await file.read(1024 * 1024):
+            f.write(chunk)
 
     ext = Path(safe_name).suffix.lower()
     is_image = ext in [".jpg", ".jpeg", ".png", ".webp", ".bmp"]
 
     if is_image:
-        # Run trained threat engine & YOLO detector on uploaded image
+        # Run trained threat engine & YOLO detector on uploaded image off the event loop
         current_video_id = Path(safe_name).stem
         current_video_source = str(target_path)
         delete_events_for_video(current_video_id)
         vector_store.delete_video(current_video_id)
-        analysis = threat_engine.analyze_image(str(target_path), KEYFRAMES_DIR)
+        analysis = await asyncio.to_thread(threat_engine.analyze_image, str(target_path), KEYFRAMES_DIR)
 
-        # Copy annotated image to frontend/public for instant zero-latency web serving
-        try:
-            import shutil
-            annotated_filename = Path(analysis["annotated_image_url"]).name
-            shutil.copyfile(KEYFRAMES_DIR / annotated_filename, BASE_DIR / "frontend" / "public" / annotated_filename)
-            shutil.copyfile(target_path, BASE_DIR / "frontend" / "public" / safe_name)
-        except Exception as e:
-            print(f"[Upload Public Copy Error] {e}")
+        # Copy annotated image to frontend/public for local dev serving
+        if not CLOUD_LITE:
+            try:
+                import shutil
+                annotated_filename = Path(analysis["annotated_image_url"]).name
+                shutil.copyfile(KEYFRAMES_DIR / annotated_filename, BASE_DIR / "frontend" / "public" / annotated_filename)
+                shutil.copyfile(target_path, BASE_DIR / "frontend" / "public" / safe_name)
+            except Exception as e:
+                print(f"[Upload Public Copy Error] {e}")
 
         # Register event in database
         event_id = f"evt_{int(time.time() * 1000)}"
@@ -465,28 +502,8 @@ async def upload_video(request: Request, file: UploadFile = File(...)):
             "message": f"Image analyzed with trained surveillance neural model: {analysis['label']} ({analysis['confidence']*100:.1f}%)"
         }
 
-    # Video Processing Flow: Ensure 100% playable H.264 MP4 for all browsers
-    mp4_name = Path(safe_name).stem + "_h264.mp4"
-    dest_mp4 = STORAGE_DIR / mp4_name
-
-    try:
-        import subprocess, imageio_ffmpeg
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        cmd = [
-            ffmpeg_exe, "-y", "-i", str(target_path),
-            "-c:v", "libx264", "-preset", "ultrafast",
-            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-            "-an", str(dest_mp4)
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if res.returncode == 0 and dest_mp4.exists() and dest_mp4.stat().st_size > 0:
-            playable_filename = mp4_name
-            target_path = dest_mp4
-        else:
-            playable_filename = safe_name
-    except Exception as e:
-        print(f"[FFmpeg Transcode Exception] {e}")
-        playable_filename = safe_name
+    # Video Processing Flow: Ensure playable H.264 MP4 off the event loop
+    playable_filename, target_path = await asyncio.to_thread(_transcode_video_for_web, target_path, safe_name)
 
     current_video_id = Path(playable_filename).stem
     current_video_source = str(target_path)
@@ -494,8 +511,10 @@ async def upload_video(request: Request, file: UploadFile = File(...)):
     delete_events_for_video(current_video_id)
     vector_store.delete_video(current_video_id)
 
-    # Run trained threat engine & temporal anomaly analysis on video
-    analysis = threat_engine.analyze_video(str(target_path), KEYFRAMES_DIR, video_id=current_video_id)
+    # Run trained threat engine & temporal anomaly analysis off the event loop
+    analysis = await asyncio.to_thread(
+        threat_engine.analyze_video, str(target_path), KEYFRAMES_DIR, video_id=current_video_id
+    )
 
     # Register event in database
     event_id = f"evt_{int(time.time() * 1000)}"
@@ -519,15 +538,16 @@ async def upload_video(request: Request, file: UploadFile = File(...)):
         analysis["category"], analysis["t_start"], analysis["t_end"]
     )
 
-    # Copy to frontend/public for instant local zero-latency web serving
-    try:
-        import shutil
-        public_dest = BASE_DIR / "frontend" / "public" / playable_filename
-        shutil.copyfile(target_path, public_dest)
-        peak_name = Path(analysis["annotated_image_url"]).name
-        shutil.copyfile(KEYFRAMES_DIR / peak_name, BASE_DIR / "frontend" / "public" / peak_name)
-    except Exception:
-        pass
+    # Copy to frontend/public for local dev serving
+    if not CLOUD_LITE:
+        try:
+            import shutil
+            public_dest = BASE_DIR / "frontend" / "public" / playable_filename
+            shutil.copyfile(target_path, public_dest)
+            peak_name = Path(analysis["annotated_image_url"]).name
+            shutil.copyfile(KEYFRAMES_DIR / peak_name, BASE_DIR / "frontend" / "public" / peak_name)
+        except Exception:
+            pass
 
     # Start replaying uploaded file as simulated stream
     stream_manager.start_simulated_stream(str(target_path))
