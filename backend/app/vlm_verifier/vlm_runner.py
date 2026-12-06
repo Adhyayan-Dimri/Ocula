@@ -11,6 +11,7 @@ DEFAULT_VLM_MODEL_ID = os.getenv("OCULA_VLM_MODEL", "mlx-community/Qwen2.5-VL-3B
 
 
 def _strip_markdown(text: str) -> str:
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
     text = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
     text = re.sub(r"__(.*?)__", r"\1", text)
     text = re.sub(r"^#{1,6}\s+", "", text, flags=re.MULTILINE)
@@ -170,11 +171,16 @@ class VLMVerifier:
         """Discovers active Groq vision + text models dynamically and caches the list."""
         import json, urllib.request
         override = os.getenv("OCULA_GROQ_MODEL", "").strip()
+        headers = {
+            "Authorization": f"Bearer {groq_key}",
+            "User-Agent": "Mozilla/5.0 (compatible; OculaAI/1.0)",
+            "Accept": "application/json",
+        }
         if self._groq_models_cache is None:
             try:
                 req = urllib.request.Request(
                     "https://api.groq.com/openai/v1/models",
-                    headers={"Authorization": f"Bearer {groq_key}"},
+                    headers=headers,
                 )
                 with urllib.request.urlopen(req, timeout=8) as resp:
                     data = json.loads(resp.read().decode())
@@ -203,9 +209,17 @@ class VLMVerifier:
                     if any(k in ml for k in ("vl", "vision", "qwen3.8", "muse-spark")):
                         vision_model = m
                         break
+            if not vision_model and not ids:
+                vision_model = "qwen/qwen3.8-27b"
 
-        text_model = "llama-3.3-70b-versatile" if ("llama-3.3-70b-versatile" in ids or not ids) else (
-            next((m for m in ids if "llama-3.3-70b" in m.lower() or "llama-3.1-8b" in m.lower()), ids[0])
+        text_priority = [
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "qwen/qwen3.8-27b",
+            "llama-3.3-70b-versatile",
+        ]
+        text_model = next((m for m in text_priority if m in ids), None) or (
+            next((m for m in ids if not any(x in m.lower() for x in ("whisper", "orpheus", "guard"))), "openai/gpt-oss-20b")
         )
         return vision_model, text_model
 
@@ -216,26 +230,32 @@ class VLMVerifier:
         groq_key = os.getenv("GROQ_API_KEY", "").strip()
         if groq_key:
             vision_model, text_model = self._pick_groq_models(groq_key)
+            groq_headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {groq_key}",
+                "User-Agent": "Mozilla/5.0 (compatible; OculaAI/1.0)",
+                "Accept": "application/json",
+            }
             # 1. Try Groq multimodal vision model if frames are attached and a vision model is active
             if image_paths and vision_model:
                 try:
                     content = [{"type": "text", "text": prompt_text}]
-                    for p in image_paths[:2]:
+                    for p in image_paths[:1]:
                         with open(p, "rb") as f:
                             b64 = base64.b64encode(f.read()).decode("ascii")
                         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
                     payload = json.dumps({
                         "model": vision_model,
                         "messages": [{"role": "user", "content": content}],
-                        "max_tokens": 240,
+                        "max_tokens": 300,
                         "temperature": 0.2,
                     }).encode()
                     req = urllib.request.Request(
                         "https://api.groq.com/openai/v1/chat/completions",
                         data=payload,
-                        headers={"Content-Type": "application/json", "Authorization": f"Bearer {groq_key}"},
+                        headers=groq_headers,
                     )
-                    with urllib.request.urlopen(req, timeout=15) as resp:
+                    with urllib.request.urlopen(req, timeout=18) as resp:
                         body = json.loads(resp.read().decode())
                     text = body["choices"][0]["message"]["content"]
                     if text:
@@ -248,13 +268,13 @@ class VLMVerifier:
                 payload = json.dumps({
                     "model": text_model,
                     "messages": [{"role": "user", "content": prompt_text}],
-                    "max_tokens": 240,
+                    "max_tokens": 260,
                     "temperature": 0.2,
                 }).encode()
                 req = urllib.request.Request(
                     "https://api.groq.com/openai/v1/chat/completions",
                     data=payload,
-                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {groq_key}"},
+                    headers=groq_headers,
                 )
                 with urllib.request.urlopen(req, timeout=12) as resp:
                     body = json.loads(resp.read().decode())
