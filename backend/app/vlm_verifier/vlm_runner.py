@@ -236,13 +236,24 @@ class VLMVerifier:
                 "User-Agent": "Mozilla/5.0 (compatible; OculaAI/1.0)",
                 "Accept": "application/json",
             }
-            # 1. Try Groq multimodal vision model if frames are attached and a vision model is active
+            # 1. Try Groq multimodal vision model with compressed frame if active
             if image_paths and vision_model:
                 try:
+                    import cv2
                     content = [{"type": "text", "text": prompt_text}]
                     for p in image_paths[:1]:
-                        with open(p, "rb") as f:
-                            b64 = base64.b64encode(f.read()).decode("ascii")
+                        img = cv2.imread(p)
+                        if img is not None:
+                            h, w = img.shape[:2]
+                            scale = min(1.0, 480.0 / max(h, w, 1))
+                            if scale < 1.0:
+                                img = cv2.resize(img, (max(1, int(w * scale)), max(1, int(h * scale))))
+                            ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                            raw_bytes = buf.tobytes() if ok else open(p, "rb").read()
+                        else:
+                            with open(p, "rb") as f:
+                                raw_bytes = f.read()
+                        b64 = base64.b64encode(raw_bytes).decode("ascii")
                         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
                     payload = json.dumps({
                         "model": vision_model,

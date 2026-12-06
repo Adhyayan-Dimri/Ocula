@@ -640,11 +640,18 @@ export default function App() {
         const nextBoxes = nextFrame.boxes || [];
         const nextById = new Map(nextBoxes.map((b) => [b.id, b]));
         const interpolated = (prevFrame.boxes || []).map((b) => {
+          const cx1 = (b.nx1 + b.nx2) * 0.5;
+          const cy1 = (b.ny1 + b.ny2) * 0.5;
           let nb = nextById.get(b.id);
+          if (nb) {
+            const cxn = (nb.nx1 + nb.nx2) * 0.5;
+            const cyn = (nb.ny1 + nb.ny2) * 0.5;
+            if (Math.hypot(cxn - cx1, cyn - cy1) > 0.24) {
+              nb = null;
+            }
+          }
           if (!nb) {
-            const cx1 = (b.nx1 + b.nx2) * 0.5;
-            const cy1 = (b.ny1 + b.ny2) * 0.5;
-            let bestDist = 0.22;
+            let bestDist = 0.16;
             for (const cand of nextBoxes) {
               if ((cand.class_name || 'person') !== (b.class_name || 'person')) continue;
               const cx2 = (cand.nx1 + cand.nx2) * 0.5;
@@ -822,7 +829,9 @@ export default function App() {
     stopCameraStream();
     setLiveTracks([]);
     const isImg = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|bmp)$/i.test(file.name);
-    const isBrowserPlayable = /\.(mp4|webm|ogg|m4v)$/i.test(file.name) || /^video\/(mp4|webm|ogg)$/i.test(file.type || '');
+    const probeVideo = document.createElement('video');
+    const canPlayMime = !isImg && file.type ? probeVideo.canPlayType(file.type) : '';
+    const isBrowserPlayable = Boolean(canPlayMime) || /\.(mp4|webm|ogg|m4v)$/i.test(file.name);
     const localBlobUrl = URL.createObjectURL(file);
     let resolvedMediaType = isImg ? 'image' : 'video';
 

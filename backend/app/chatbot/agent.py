@@ -164,21 +164,8 @@ class ConversationalAgent:
         )
 
     def _needs_visual_frames(self, q_lower: str, ts: Optional[float]) -> bool:
-        if ts is not None:
-            return True
-        visual_terms = (
-            "wear", "wearing", "shirt", "pants", "trouser", "jeans", "clothes", "clothing",
-            "attire", "outfit", "jacket", "hoodie", "coat", "dress", "color", "colour",
-            "attacker", "suspect", "victim", "assailant", "room", "furniture", "chair",
-            "bed", "table", "couch", "sofa", "floor", "door", "window", "wall",
-            "background", "environment", "setting", "inside", "outside", "lighting",
-            "dark", "bright", "holding", "carrying", "bag", "suitcase", "object",
-            "doing", "action", "posture", "standing", "sitting", "lying", "walking",
-            "falling", "looking", "face", "hair", "person", "describe", "explain",
-            "why", "happening", "happened", "see", "visible", "detail", "scene",
-            "who", "where", "summar", "overview",
-        )
-        return any(w in q_lower for w in visual_terms)
+        # Always attach sampled visual frames unless query is explicitly archive/meta-only
+        return not self._is_archive_query(q_lower)
 
     def _classify_bgr_color(self, crop) -> str:
         if crop is None or crop.size == 0:
@@ -297,14 +284,6 @@ class ConversationalAgent:
         if summary_data["duration_s"] > 0:
             lines.append(f"Analyzed Duration: {summary_data['duration_s']} seconds")
 
-        pixel_appearance = self._inspect_visual_details(
-            source_video_path=source_video_path,
-            video_id=video_id,
-            ts=ts,
-            primary_event=primary_event,
-            dur_s=summary_data["duration_s"],
-        ) if hasattr(self, "_inspect_visual_details") else ""
-
         if counts["has_tracks"]:
             lines.append(
                 f"Confirmed Unique People Count: {counts['unique_people_count']} person(s) "
@@ -364,11 +343,6 @@ class ConversationalAgent:
             else:
                 lines.append("Cross-Video LanceDB Archive Matches: none stored yet.")
 
-        if rag_hits and include_archive_rag:
-            pass
-        if pixel_appearance:
-            lines.append(pixel_appearance)
-
         return {
             "context_text": "\n".join(lines),
             "summary_data": summary_data,
@@ -376,7 +350,6 @@ class ConversationalAgent:
             "tracks_at": tracks_at,
             "near_events": near_events,
             "rag_hits": rag_hits,
-            "pixel_appearance": pixel_appearance,
         }
 
     def answer_query(self, query: str, video_id: str = "demo_stream", source_video_path: str = "") -> Dict[str, Any]:
@@ -466,8 +439,9 @@ class ConversationalAgent:
             source_video_path=source_video_path,
         )
 
+        has_visual_question = any(v in q_lower for v in ("wear", "clothes", "clothing", "shirt", "pants", "jacket", "color", "colour", "room", "furniture", "describe", "doing", "posture", "attacker"))
         # 4. Pure Quantitative / Strict Numeric & Classification Fast-Paths (100% Exact)
-        if any(p in q_lower for p in ("how many", "count", "number of people", "number of person", "anyone else", "objects detected", "what objects")):
+        if not has_visual_question and any(p in q_lower for p in ("how many", "count", "number of people", "number of person", "anyone else", "objects detected", "what objects")):
             counts = ctx["counts"]
             if counts["has_tracks"]:
                 unique = counts["unique_people_count"]
@@ -645,7 +619,7 @@ class ConversationalAgent:
                 }
 
         if any(p in q_lower for p in ("wear", "shirt", "pants", "trouser", "jeans", "clothes", "clothing", "attire", "outfit", "jacket", "hoodie", "coat", "dress", "color", "colour", "attacker", "suspect", "victim", "assailant", "posture", "stance", "light", "dark", "night", "bright", "quality", "clahe", "clear", "visible", "scene", "look", "room", "environment", "object", "bag", "car", "vehicle", "weapon", "knife", "gun", "fire", "smoke")):
-            pixel_desc = ctx.get("pixel_appearance") or self._inspect_visual_details(source_video_path, video_id, ts, primary_event, dur_s)
+            pixel_desc = self._inspect_visual_details(source_video_path, video_id, ts, primary_event, dur_s)
             obj_desc = ", ".join(f"{k}: {v}" for k, v in obj_map.items()) if obj_map else "no distinct tracked objects"
             base_parts = []
             if pixel_desc:
