@@ -367,7 +367,7 @@ class ChatQueryRequest(BaseModel):
     video_id: Optional[str] = None
 
 @app.post("/api/chat")
-def chat_query(req: ChatQueryRequest):
+async def chat_query(req: ChatQueryRequest):
     vid = req.video_id
     if not vid or vid.startswith("sess_") or vid in ("default_stream", "live_stream"):
         vid = current_video_id
@@ -385,7 +385,7 @@ def chat_query(req: ChatQueryRequest):
                 found_src = str(cand_pk)
         if found_src:
             src_path = found_src
-    response = chat_agent.answer_query(req.query, video_id=vid, source_video_path=src_path)
+    response = await asyncio.to_thread(chat_agent.answer_query, req.query, video_id=vid, source_video_path=src_path)
     return response
 
 def _transcode_video_for_web(target_path: Path, safe_name: str):

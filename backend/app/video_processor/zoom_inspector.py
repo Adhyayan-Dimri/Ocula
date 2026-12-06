@@ -106,11 +106,14 @@ def generate_zoom_incident_clip(
     cap.release()
     out.release()
 
-    # Transcode with ffmpeg if available
+    # Transcode with imageio_ffmpeg if available
     try:
+        import imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         cmd = [
-            "ffmpeg", "-y", "-i", temp_raw,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ffmpeg_exe, "-y", "-i", temp_raw,
+            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             str(output_path)
         ]
         subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)

@@ -1,4 +1,6 @@
+from collections import defaultdict
 from typing import Dict, Any, List, Optional
+from statistics import median
 from ..storage.db import query_events_db, get_event_by_id
 from ..storage.vector_store import vector_store
 from ..storage.parquet_logger import track_logger
@@ -34,22 +36,20 @@ def tool_get_event_at(
     return events
 
 
-def tool_get_tracks_at(video_id: str, timestamp_sec: float, window_sec: float = 0.75) -> Dict[str, Any]:
-    df = track_logger.get_tracks_dataframe(video_id)
-    if df.empty:
+def tool_get_tracks_at(video_id: str, timestamp_sec: float, window_sec: float = 0.95) -> Dict[str, Any]:
+    rows = track_logger.get_tracks_rows(video_id)
+    if not rows:
         return {"found": False, "boxes": [], "people_count": 0, "objects": []}
 
-    # Pick nearest sampled timestamp within window
-    timestamps = df["timestamp"].unique()
-    if len(timestamps) == 0:
+    timestamps = sorted({float(r.get("timestamp", 0.0)) for r in rows})
+    if not timestamps:
         return {"found": False, "boxes": [], "people_count": 0, "objects": []}
 
-    nearest_t = min(timestamps, key=lambda t: abs(float(t) - timestamp_sec))
-    if abs(float(nearest_t) - timestamp_sec) > window_sec:
+    nearest_t = min(timestamps, key=lambda t: abs(t - timestamp_sec))
+    if abs(nearest_t - timestamp_sec) > window_sec:
         return {"found": False, "boxes": [], "people_count": 0, "objects": []}
 
-    sub = df[df["timestamp"] == nearest_t]
-    boxes = sub.to_dict(orient="records")
+    boxes = [r for r in rows if abs(float(r.get("timestamp", 0.0)) - nearest_t) < 1e-4]
     people = sum(1 for b in boxes if b.get("class_name") == "person")
     objects = sorted({str(b.get("class_name", "object")) for b in boxes})
     cats = [str(b.get("category", "normal")) for b in boxes if b.get("category") and b.get("category") != "normal"]
@@ -107,13 +107,13 @@ def tool_semantic_search(
 def tool_video_summary(video_id: str) -> Dict[str, Any]:
     video_events = query_events_db(video_id=video_id, limit=30)
 
-    df = track_logger.get_tracks_dataframe(video_id)
+    rows = track_logger.get_tracks_rows(video_id)
     counts = tool_count_people(video_id)
-    if not df.empty:
+    if rows:
         unique_people = counts["unique_people_count"]
-        duration_s = float(df["timestamp"].max()) if "timestamp" in df.columns else 0.0
-        detected_objects = sorted(counts.get("object_counts", {}).keys()) or (
-            sorted({str(c) for c in df["class_name"].dropna().unique()}) if "class_name" in df.columns else []
+        duration_s = max((float(r.get("timestamp", 0.0)) for r in rows), default=0.0)
+        detected_objects = sorted(counts.get("object_counts", {}).keys()) or sorted(
+            {str(r.get("class_name", "person")) for r in rows if r.get("class_name")}
         )
     else:
         unique_people = 0
@@ -159,41 +159,48 @@ def tool_video_summary(video_id: str) -> Dict[str, Any]:
     }
 
 
-def _filter_confirmed_tracks(sub_df) -> "pd.DataFrame":
-    if sub_df.empty:
-        return sub_df
-    n_total_ts = max(1, int(sub_df["timestamp"].nunique()))
+def _filter_confirmed_rows(sub_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not sub_rows:
+        return []
+    n_total_ts = max(1, len({round(float(r.get("timestamp", 0.0)), 3) for r in sub_rows}))
     min_frames = 3 if n_total_ts >= 8 else (2 if n_total_ts >= 4 else 1)
-    counts_by_id = sub_df.groupby("track_id")["timestamp"].nunique()
-    valid_ids = counts_by_id[counts_by_id >= min_frames].index.tolist()
+    ts_by_id = defaultdict(set)
+    for r in sub_rows:
+        ts_by_id[r.get("track_id")].add(round(float(r.get("timestamp", 0.0)), 3))
+    valid_ids = {tid for tid, tset in ts_by_id.items() if len(tset) >= min_frames}
     if not valid_ids:
-        # Keep the longest-lived track(s) if no track met min_frames
-        max_len = int(counts_by_id.max())
-        valid_ids = counts_by_id[counts_by_id == max_len].index.tolist()
-    return sub_df[sub_df["track_id"].isin(valid_ids)]
+        max_len = max(len(tset) for tset in ts_by_id.values())
+        valid_ids = {tid for tid, tset in ts_by_id.items() if len(tset) == max_len}
+    return [r for r in sub_rows if r.get("track_id") in valid_ids]
 
 
 def tool_count_people(video_id: str) -> Dict[str, Any]:
-    df = track_logger.get_tracks_dataframe(video_id)
-    if not df.empty:
-        person_df = df[df["class_name"] == "person"] if "class_name" in df.columns else df
-        confirmed_person_df = _filter_confirmed_tracks(person_df)
-        unique = int(confirmed_person_df["track_id"].nunique()) if not confirmed_person_df.empty else 0
-        if not confirmed_person_df.empty:
-            per_ts = confirmed_person_df.groupby("timestamp")["track_id"].nunique()
-            peak = int(per_ts.max())
-            typical = int(round(float(per_ts.median())))
-            avg_people = round(float(per_ts.mean()), 1)
+    rows = track_logger.get_tracks_rows(video_id)
+    if rows:
+        person_rows = [r for r in rows if r.get("class_name", "person") == "person"]
+        confirmed_person_rows = _filter_confirmed_rows(person_rows)
+        unique = len({r.get("track_id") for r in confirmed_person_rows}) if confirmed_person_rows else 0
+        if confirmed_person_rows:
+            ids_by_ts = defaultdict(set)
+            for r in confirmed_person_rows:
+                ids_by_ts[round(float(r.get("timestamp", 0.0)), 3)].add(r.get("track_id"))
+            counts_per_ts = [len(s) for s in ids_by_ts.values()]
+            peak = max(counts_per_ts)
+            typical = int(round(float(median(counts_per_ts))))
+            avg_people = round(sum(counts_per_ts) / len(counts_per_ts), 1)
         else:
             peak = 0
             typical = 0
             avg_people = 0.0
         object_counts = {}
-        if "class_name" in df.columns:
-            for cls_n, grp in df.groupby("class_name"):
-                c_grp = _filter_confirmed_tracks(grp)
-                if not c_grp.empty:
-                    object_counts[str(cls_n)] = int(c_grp["track_id"].nunique())
+        rows_by_cls = defaultdict(list)
+        for r in rows:
+            if r.get("class_name"):
+                rows_by_cls[str(r["class_name"])].append(r)
+        for cls_n, cls_rows in rows_by_cls.items():
+            c_rows = _filter_confirmed_rows(cls_rows)
+            if c_rows:
+                object_counts[cls_n] = len({r.get("track_id") for r in c_rows})
         return {
             "video_id": video_id,
             "has_tracks": True,

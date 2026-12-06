@@ -13,6 +13,7 @@ from .tools import (
     tool_make_heatmap,
     tool_make_zoom,
 )
+from ..config import CLOUD_LITE
 from ..vlm_verifier.vlm_runner import vlm_verifier
 from ..storage.vector_store import vector_store
 
@@ -420,20 +421,22 @@ class ConversationalAgent:
                     "tool_used": "query_events",
                 }
 
-        # 5. Local Qwen2.5-VL-3B-Instruct-4bit Vision + RAG Grounded Reasoning
-        wants_vision = (not is_archive) and self._needs_visual_frames(q_lower, ts)
+        # 5. Local Qwen2.5-VL-3B-Instruct-4bit Vision + RAG Grounded Reasoning (skipped in Linux Cloud Lite mode)
+        wants_vision = (not CLOUD_LITE) and (not is_archive) and self._needs_visual_frames(q_lower, ts)
         sampled_frames = (
             _sample_video_frames(source_video_path, video_id, target_ts=ts, primary_event=primary_event)
             if wants_vision
             else []
         )
 
-        llm_answer = vlm_verifier.answer_grounded(
-            query=query,
-            structured_context=ctx["context_text"],
-            image_paths=sampled_frames,
-            max_tokens=200,
-        )
+        llm_answer = None
+        if not CLOUD_LITE:
+            llm_answer = vlm_verifier.answer_grounded(
+                query=query,
+                structured_context=ctx["context_text"],
+                image_paths=sampled_frames,
+                max_tokens=200,
+            )
         if llm_answer:
             evt_out = ctx["near_events"][0] if ctx["near_events"] else primary_event
             return {
@@ -444,7 +447,25 @@ class ConversationalAgent:
                 "tool_used": "qwen2.5-vl-3b+rag" if is_archive else ("qwen2.5-vl-3b+vision" if sampled_frames else "qwen2.5-vl-3b"),
             }
 
-        # 6. Deterministic Fallbacks (when VLM is unavailable or failed)
+        # 6. Structured Intent-Aware Synthesis (active in Cloud Lite mode & when local VLM is absent)
+        if is_archive:
+            rag_hits = ctx["rag_hits"]
+            if rag_hits:
+                hit_lines = [
+                    f"- {h['video_id']}: {_clean_label(h['category'])} ({_fmt_time(h['t_start'])} to {_fmt_time(h['t_end'])}) — {h['summary']}"
+                    for h in rag_hits[:4]
+                ]
+                return {
+                    "answer": "Matching incidents across indexed surveillance clips:\n" + "\n".join(hit_lines),
+                    "type": "text",
+                    "tool_used": "semantic_search",
+                }
+            return {
+                "answer": f"No cross-video archive matches were found for '{query}'. Currently inspected clip: {video_id}.",
+                "type": "text",
+                "tool_used": "semantic_search",
+            }
+
         if ts is not None:
             tracks_at = ctx["tracks_at"]
             near_events = ctx["near_events"]
@@ -461,28 +482,118 @@ class ConversationalAgent:
                     objs = ", ".join(tracks_at["objects"]) if tracks_at["objects"] else "no tracked objects"
                     parts.append(f"At {tracks_at['timestamp']}s, {tracks_at['people_count']} person(s) were visible ({objs}).")
                 return {"answer": " ".join(parts), "type": "text", "tool_used": "get_event_at"}
-            return {"answer": f"At {t_label}, no events or tracks were logged.", "type": "text", "tool_used": "get_event_at"}
+            return {"answer": f"At {t_label}, no events or tracked objects were logged near that second.", "type": "text", "tool_used": "get_event_at"}
 
-        if any(p in q_lower for p in ("timestamp", "what time", "when did", "when was", "when does", "how long", "duration")):
-            if non_normal:
-                e = non_normal[0]
-                span = max(0.0, float(e["t_end"]) - float(e["t_start"]))
-                return {
-                    "answer": f"The {_clean_label(e['category'])} incident occurred from {_fmt_time(e['t_start'])} to {_fmt_time(e['t_end'])} (duration {span:.1f}s, {int(e['confidence']*100)}% confidence).",
-                    "type": "event_detail",
-                    "event": e,
-                    "tool_used": "query_events",
-                }
+        counts = ctx["counts"]
+        sdata = ctx["summary_data"]
+        dur_s = sdata.get("duration_s", 0.0)
+        uniq_p = counts.get("unique_people_count", 0)
+        peak_p = counts.get("peak_concurrent_count", 0)
+        avg_p = counts.get("avg_people_per_frame", 0.0)
+        obj_map = counts.get("object_counts", {})
+
+        if q_lower in ("hi", "hello", "hey", "yo", "help") or any(p in q_lower for p in ("what can you", "how can you", "capabilities")):
+            dur_note = f"{dur_s}s" if dur_s else "current"
+            cat_note = _clean_label(primary_event["category"]) if primary_event else "Unanalyzed"
+            return {
+                "answer": (
+                    f"Ready on {video_id} ({dur_note}, status: {cat_note}, {uniq_p} tracked person(s)). "
+                    f"You can ask for people/object counts, exact timestamps, scene summary, risk/confidence score, a TURBO heatmap video, or zoom/keyframe inspection."
+                ),
+                "type": "text",
+                "tool_used": "assistant_help",
+            }
+
+        if any(p in q_lower for p in ("risk", "severity", "confidence", "sure", "certain", "danger", "safe", "review", "alert", "threat")):
             if primary_event:
+                conf_pct = int(round(float(primary_event["confidence"]) * 100))
+                sev = str(primary_event.get("severity", "low")).upper()
+                cat_lbl = _clean_label(primary_event["category"])
+                rev = "Flagged for human verification" if primary_event.get("needs_review") else "No human review escalation required"
                 return {
-                    "answer": f"No threat timestamps were triggered across this {ctx['summary_data']['duration_s']}s clip; activity remained {_clean_label(primary_event['category'])}.",
-                    "type": "text",
-                    "tool_used": "query_events",
+                    "answer": (
+                        f"Assessment for {video_id}: {cat_lbl} | Severity: {sev} | Confidence: {conf_pct}%. "
+                        f"{rev}. Tracked {uniq_p} person(s) across {len(non_normal)} suspicious window(s)."
+                    ),
+                    "type": "event_detail",
+                    "event": primary_event,
+                    "keyframe_url": _keyframe_url(primary_event.get("keyframe_path")),
+                    "tool_used": "risk_assessment",
                 }
+
+        if any(p in q_lower for p in ("who", "people", "person", "crowd", "anyone", "alone")):
+            if counts["has_tracks"]:
+                return {
+                    "answer": (
+                        f"Ocula tracked {uniq_p} distinct person ID(s) in {video_id}, "
+                        f"with up to {peak_p} visible simultaneously (average {avg_p} per sampled frame)."
+                    ),
+                    "type": "text",
+                    "data": counts,
+                    "tool_used": "count_people",
+                }
+
+        if any(p in q_lower for p in ("light", "dark", "night", "bright", "quality", "clahe", "clear", "visible", "scene", "look", "wear", "clothing", "room", "environment", "object", "bag", "car", "vehicle", "weapon", "knife", "gun", "fire", "smoke")):
+            luma_note = ""
+            if source_video_path and os.path.exists(source_video_path):
+                cap = cv2.VideoCapture(source_video_path)
+                if cap.isOpened():
+                    ret, fr = cap.read()
+                    cap.release()
+                    if ret and fr is not None:
+                        mean_luma = float(cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).mean())
+                        if mean_luma < 65:
+                            luma_note = f"Lighting is low/dim (avg luma {mean_luma:.0f}/255 — Low-Light CLAHE enhancement is recommended). "
+                        elif mean_luma > 185:
+                            luma_note = f"Scene illumination is high/bright (avg luma {mean_luma:.0f}/255). "
+                        else:
+                            luma_note = f"Lighting is balanced (avg luma {mean_luma:.0f}/255). "
+            obj_desc = ", ".join(f"{k}: {v}" for k, v in obj_map.items()) if obj_map else "no distinct tracked objects"
+            base = (
+                f"Visual telemetry for {video_id} ({dur_s}s): {luma_note}"
+                f"Detected tracks: {obj_desc}. "
+            )
+            if primary_event:
+                base += f"Overall classification: {_clean_label(primary_event['category'])} ({int(primary_event['confidence']*100)}% confidence)."
+            return {
+                "answer": base.strip(),
+                "type": "event_detail" if primary_event else "text",
+                "event": primary_event,
+                "keyframe_url": _keyframe_url(primary_event.get("keyframe_path")) if primary_event else None,
+                "tool_used": "scene_inspection",
+            }
+
+        if any(p in q_lower for p in ("summar", "overview", "chronolog", "timeline", "happen", "describ", "explain", "detail", "report", "what is", "what's")):
+            parts = []
+            if dur_s > 0:
+                parts.append(f"Clip {video_id} spans {dur_s}s with {uniq_p} tracked person(s) (peak simultaneous: {peak_p}).")
+            if obj_map:
+                non_p = [f"{k} ({v})" for k, v in obj_map.items() if k != "person"]
+                if non_p:
+                    parts.append("Other tracked objects: " + ", ".join(non_p) + ".")
+            if non_normal:
+                ev_str = "; ".join(
+                    f"{_clean_label(e['category'])} from {_fmt_time(e['t_start'])} to {_fmt_time(e['t_end'])} ({int(e['confidence']*100)}%)"
+                    for e in non_normal[:3]
+                )
+                parts.append(f"Logged incident(s): {ev_str}.")
+            if primary_event:
+                parts.append(primary_event["summary"])
+            return {
+                "answer": " ".join(parts) if parts else "Analysis complete; ask about people counts, timestamps, or heatmaps.",
+                "type": "event_detail" if primary_event else "text",
+                "event": primary_event,
+                "keyframe_url": _keyframe_url(primary_event.get("keyframe_path")) if primary_event else None,
+                "tool_used": "video_summary",
+            }
 
         if primary_event:
             return {
-                "answer": f"{_clean_label(primary_event['category'])} ({int(primary_event['confidence']*100)}% confidence): {primary_event['summary']}",
+                "answer": (
+                    f"[{video_id}] {_clean_label(primary_event['category'])} ({int(primary_event['confidence']*100)}% confidence, "
+                    f"{_fmt_time(primary_event['t_start'])}–{_fmt_time(primary_event['t_end'])}), "
+                    f"{uniq_p} person(s) tracked. {primary_event['summary']}"
+                ),
                 "type": "text",
                 "tool_used": "query_events",
             }

@@ -71,6 +71,15 @@ class TrackLogger:
         parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
         if parquet_path.exists():
             return pd.read_parquet(str(parquet_path))
+        json_path = PARQUET_DIR / f"{video_id}_tracks.json"
+        if json_path.exists():
+            try:
+                with open(json_path, "r") as f:
+                    rows = json.load(f)
+                if rows:
+                    return pd.DataFrame(rows)
+            except Exception:
+                pass
         if self.buffer:
             df = pd.DataFrame(self.buffer)
             return df[df["video_id"] == video_id]

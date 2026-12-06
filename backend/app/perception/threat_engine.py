@@ -321,9 +321,9 @@ class SurveillanceThreatEngine:
         duration_sec = total_frames / max(1.0, fps)
         vid_key = video_id or Path(video_path).stem
 
-        # Sample densely on local hardware; stay accurate & memory-bounded in cloud lite mode
+        # Sample densely on local hardware; keep cloud inference responsive & under memory ceiling
         if CLOUD_LITE:
-            target_samples = min(32, max(12, int(duration_sec * 3.0)))
+            target_samples = min(14, max(6, int(duration_sec * 1.8)))
         else:
             target_samples = min(140, max(12, int(duration_sec * 6.0)))
         step = max(1, total_frames // max(1, target_samples))

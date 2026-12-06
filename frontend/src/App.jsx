@@ -712,6 +712,7 @@ export default function App() {
     stopCameraStream();
     setLiveTracks([]);
     const isImg = file.type.startsWith('image/') || /\.(jpg|jpeg|png|webp|bmp)$/i.test(file.name);
+    const isBrowserPlayable = /\.(mp4|webm|ogg|m4v)$/i.test(file.name) || /^video\/(mp4|webm|ogg)$/i.test(file.type || '');
     const localBlobUrl = URL.createObjectURL(file);
     let resolvedMediaType = isImg ? 'image' : 'video';
 
@@ -722,6 +723,7 @@ export default function App() {
       videoSrc: isImg ? '' : localBlobUrl,
       annotatedImg: isImg ? localBlobUrl : null,
       fallbackBlobUrl: localBlobUrl,
+      remoteVideoUrl: '',
       activeVideoId: null,
       events: [],
       messages: [
@@ -785,7 +787,12 @@ export default function App() {
         }
 
         if (resolvedMediaType !== 'image' && (result.video_url || result.relative_url)) {
-          patch.videoSrc = resolveMediaUrl(result.video_url || result.relative_url);
+          const remoteUrl = resolveMediaUrl(result.video_url || result.relative_url);
+          patch.remoteVideoUrl = remoteUrl;
+          // Keep instant local blob playing if the browser natively decodes the file; only switch to transcoded MP4 when needed (e.g. .avi/.mkv/.mov)
+          if (!isBrowserPlayable) {
+            patch.videoSrc = remoteUrl;
+          }
         }
 
         if (Array.isArray(ana.frame_tracks)) {
@@ -840,7 +847,7 @@ export default function App() {
         ],
       }), { persist: false });
     } finally {
-      if (resolvedMediaType !== 'image') {
+      if (resolvedMediaType !== 'image' && !isBrowserPlayable) {
         setTimeout(() => {
           if (videoRef.current) {
             videoRef.current.load();
@@ -1727,8 +1734,8 @@ export default function App() {
                       <>
                         <video
                           ref={videoRef}
-                          key={`${activeSessionId || 'home'}_${isWebcamActive ? 'cam' : videoSrc}`}
-                          src={isWebcamActive ? undefined : resolveMediaUrl(videoSrc || activeSession?.fallbackBlobUrl)}
+                          key={activeSessionId || 'home'}
+                          src={isWebcamActive ? undefined : resolveMediaUrl(videoSrc || activeSession?.remoteVideoUrl || activeSession?.fallbackBlobUrl)}
                           poster={annotatedImg ? resolveMediaUrl(annotatedImg) : undefined}
                           controls={!isWebcamActive}
                           autoPlay
@@ -1737,7 +1744,7 @@ export default function App() {
                           playsInline
                           className="html5-video-player"
                           onError={(e) => {
-                            const fb = activeSession?.fallbackBlobUrl;
+                            const fb = activeSession?.remoteVideoUrl || activeSession?.fallbackBlobUrl;
                             if (!isWebcamActive && fb && e.currentTarget.src !== fb) {
                               e.currentTarget.src = fb;
                               e.currentTarget.load();

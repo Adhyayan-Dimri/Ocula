@@ -1,7 +1,6 @@
 import os
 import cv2
 import numpy as np
-import pandas as pd
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -25,10 +24,10 @@ def generate_heatmap_video(
         output_filename = f"{video_id}_heatmap.mp4"
     output_path = HEATMAPS_DIR / output_filename
 
-    # Load tracks from Parquet
-    df = track_logger.get_tracks_dataframe(video_id)
-    if not df.empty and category_filter and category_filter != "all":
-        df = df[df["category"] == category_filter]
+    # Load tracks from JSON / Parquet without forcing pandas dependency in Cloud Lite
+    rows = track_logger.get_tracks_rows(video_id)
+    if rows and category_filter and category_filter != "all":
+        rows = [r for r in rows if r.get("category") == category_filter]
 
     cap = cv2.VideoCapture(source_video_path)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
@@ -50,14 +49,20 @@ def generate_heatmap_video(
         timestamp = frame_idx / fps
         heat_grid *= decay_rate
 
-        if not df.empty:
-            # Query tracks near this timestamp
-            current_tracks = df[(df["timestamp"] >= timestamp - 0.5 / fps) & 
-                                (df["timestamp"] <= timestamp + 0.5 / fps)]
+        if rows:
+            window = max(0.25, 0.5 / fps)
+            current_tracks = [
+                r for r in rows
+                if abs(float(r.get("timestamp", 0.0)) - timestamp) <= window
+            ]
 
-            for _, row in current_tracks.iterrows():
-                cx = int((row["x1"] + row["x2"]) / 2)
-                cy = int(row["y2"])  # foot point
+            for row in current_tracks:
+                rfw = float(row.get("fw") or width)
+                rfh = float(row.get("fh") or height)
+                sx = width / max(1.0, rfw)
+                sy = height / max(1.0, rfh)
+                cx = int(((row["x1"] + row["x2"]) / 2.0) * sx)
+                cy = int(row["y2"] * sy)  # foot point
                 weight = float(row.get("anomaly_weight", 1.0))
                 if weight <= 0.0:
                     weight = 1.0
@@ -92,11 +97,14 @@ def generate_heatmap_video(
     cap.release()
     out.release()
 
-    # Finalize with ffmpeg if available, otherwise keep raw mp4
+    # Finalize with imageio_ffmpeg H.264 encoder for full browser compatibility
     try:
+        import imageio_ffmpeg
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         cmd = [
-            "ffmpeg", "-y", "-i", temp_raw, "-i", source_video_path,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            ffmpeg_exe, "-y", "-i", temp_raw, "-i", source_video_path,
+            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "1",
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             "-c:a", "copy", "-map", "0:v:0", "-map", "1:a:0?",
             str(output_path)
         ]
