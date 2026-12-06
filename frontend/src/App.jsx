@@ -197,7 +197,13 @@ export default function App() {
   const persistSessionToServer = (sess) => {
     const token = authTokenRef.current;
     if (!token || !sess || !sess.id) return;
-    const { videoTracks: _omitTracks, ...serializable } = sess;
+    const { videoTracks: _omitTracks, fallbackBlobUrl: _omitBlob, ...serializable } = sess;
+    if (typeof serializable.videoSrc === 'string' && serializable.videoSrc.startsWith('blob:')) {
+      serializable.videoSrc = serializable.remoteVideoUrl || '';
+    }
+    if (typeof serializable.annotatedImg === 'string' && serializable.annotatedImg.startsWith('blob:')) {
+      serializable.annotatedImg = null;
+    }
     fetch(`${API_BASE_URL}/api/user/sessions`, {
       method: 'PUT',
       headers: {
@@ -329,6 +335,8 @@ export default function App() {
     mediaType: mType = 'video',
     videoSrc: src = '',
     annotatedImg: img = null,
+    fallbackBlobUrl: blobSrc = '',
+    remoteVideoUrl: remoteSrc = '',
     activeVideoId: vid = null,
     events: evts = [],
     messages: msgs = [
@@ -348,6 +356,8 @@ export default function App() {
       mediaType: mType,
       videoSrc: src,
       annotatedImg: img,
+      fallbackBlobUrl: blobSrc,
+      remoteVideoUrl: remoteSrc,
       activeVideoId: vid,
       videoTracks: [],
       videoMeta: { width: 640, height: 360 },
@@ -639,7 +649,10 @@ export default function App() {
         const alpha = (curTime - prevFrame.t) / (nextFrame.t - prevFrame.t);
         const nextBoxes = nextFrame.boxes || [];
         const nextById = new Map(nextBoxes.map((b) => [b.id, b]));
-        const interpolated = (prevFrame.boxes || []).map((b) => {
+        const matchedNextIds = new Set();
+        const interpolated = [];
+
+        (prevFrame.boxes || []).forEach((b) => {
           const cx1 = (b.nx1 + b.nx2) * 0.5;
           const cy1 = (b.ny1 + b.ny2) * 0.5;
           const areaA = Math.max(1e-5, (b.nx2 - b.nx1) * (b.ny2 - b.ny1));
@@ -649,19 +662,20 @@ export default function App() {
             const cyn = (nb.ny1 + nb.ny2) * 0.5;
             const areaB = Math.max(1e-5, (nb.nx2 - nb.nx1) * (nb.ny2 - nb.ny1));
             const areaRatio = areaB / areaA;
-            if (Math.hypot(cxn - cx1, cyn - cy1) > 0.16 || areaRatio < 0.55 || areaRatio > 1.8) {
+            if (Math.hypot(cxn - cx1, cyn - cy1) > 0.24 || areaRatio < 0.40 || areaRatio > 2.4) {
               nb = null;
             }
           }
           if (!nb) {
-            let bestDist = 0.13;
+            let bestDist = 0.20;
             for (const cand of nextBoxes) {
+              if (matchedNextIds.has(cand.id)) continue;
               if ((cand.class_name || 'person') !== (b.class_name || 'person')) continue;
               const cx2 = (cand.nx1 + cand.nx2) * 0.5;
               const cy2 = (cand.ny1 + cand.ny2) * 0.5;
               const areaC = Math.max(1e-5, (cand.nx2 - cand.nx1) * (cand.ny2 - cand.ny1));
               const ar = areaC / areaA;
-              if (ar < 0.55 || ar > 1.8) continue;
+              if (ar < 0.42 || ar > 2.3) continue;
               const dist = Math.hypot(cx2 - cx1, cy2 - cy1);
               if (dist < bestDist) {
                 bestDist = dist;
@@ -669,16 +683,30 @@ export default function App() {
               }
             }
           }
-          if (!nb) return b;
-          return {
+          if (!nb) {
+            if (alpha < 0.5) interpolated.push(b);
+            return;
+          }
+          matchedNextIds.add(nb.id);
+          interpolated.push({
             ...b,
             nx1: b.nx1 + (nb.nx1 - b.nx1) * alpha,
             ny1: b.ny1 + (nb.ny1 - b.ny1) * alpha,
             nx2: b.nx2 + (nb.nx2 - b.nx2) * alpha,
             ny2: b.ny2 + (nb.ny2 - b.ny2) * alpha,
             is_incident_actor: b.is_incident_actor || nb.is_incident_actor,
-          };
+          });
         });
+
+        // Surface newly-entered boxes from nextFrame once past the midpoint so boxes never lag or stay missing
+        if (alpha >= 0.5) {
+          nextBoxes.forEach((nb) => {
+            if (!matchedNextIds.has(nb.id)) {
+              interpolated.push(nb);
+            }
+          });
+        }
+
         return {
           boxes: interpolated,
           frameCat: nearest.category || 'normal',
@@ -717,14 +745,19 @@ export default function App() {
       ctx.clearRect(0, 0, stageW, stageH);
 
       if (showBBoxes && activeSession && videoEl && videoEl.readyState >= 1 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
-        // Compute exact object-fit: contain rendered video sub-rectangle inside stage
+        // Compute exact object-fit: contain rendered video sub-rectangle relative to the canvas
+        const videoRect = videoEl.getBoundingClientRect();
+        const boxW = videoRect.width > 0 ? videoRect.width : stageW;
+        const boxH = videoRect.height > 0 ? videoRect.height : stageH;
+        const baseX = videoRect.width > 0 ? (videoRect.left - canvasRect.left) : 0;
+        const baseY = videoRect.height > 0 ? (videoRect.top - canvasRect.top) : 0;
         const vw = videoEl.videoWidth;
         const vh = videoEl.videoHeight;
-        const scale = Math.min(stageW / Math.max(1, vw), stageH / Math.max(1, vh));
+        const scale = Math.min(boxW / Math.max(1, vw), boxH / Math.max(1, vh));
         const drawW = vw * scale;
         const drawH = vh * scale;
-        const offsetX = (stageW - drawW) / 2;
-        const offsetY = (stageH - drawH) / 2;
+        const offsetX = baseX + (boxW - drawW) / 2;
+        const offsetY = baseY + (boxH - drawH) / 2;
 
         const curTime = videoEl.currentTime || 0;
         const { boxes, frameCat, frameIsThreat } = getBoxesForTime(curTime);
@@ -914,8 +947,14 @@ export default function App() {
         if (resolvedMediaType !== 'image' && (result.video_url || result.relative_url)) {
           const remoteUrl = resolveMediaUrl(result.video_url || result.relative_url);
           patch.remoteVideoUrl = remoteUrl;
-          // Keep instant local blob playing if the browser natively decodes the file; only switch to transcoded MP4 when needed (e.g. .avi/.mkv/.mov)
-          if (!isBrowserPlayable) {
+          const localVideoDecoded = Boolean(
+            videoRef.current
+            && videoRef.current.readyState >= 1
+            && videoRef.current.videoWidth > 0
+            && videoRef.current.videoHeight > 0
+          );
+          // Switch to backend H.264 stream whenever the file was transcoded (e.g. .avi/.mov or mp4v .mp4) or local blob failed to decode
+          if (!isBrowserPlayable || Boolean(result.was_transcoded) || !localVideoDecoded) {
             patch.videoSrc = remoteUrl;
           }
         }

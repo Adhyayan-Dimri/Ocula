@@ -236,7 +236,49 @@ class VLMVerifier:
                 "User-Agent": "Mozilla/5.0 (compatible; OculaAI/1.0)",
                 "Accept": "application/json",
             }
-            # 1. Try Groq multimodal vision model with compressed frame if active
+            def _call_groq(model_name: str, messages_payload: list, max_toks: int, timeout_s: int, use_low_reasoning: bool = False) -> Optional[str]:
+                import time as _time
+                import urllib.error
+                req_dict = {
+                    "model": model_name,
+                    "messages": messages_payload,
+                    "max_tokens": max_toks,
+                    "temperature": 0.2,
+                }
+                if use_low_reasoning and "gpt-oss" in model_name:
+                    req_dict["reasoning_effort"] = "low"
+
+                for attempt in range(2):
+                    try:
+                        req = urllib.request.Request(
+                            "https://api.groq.com/openai/v1/chat/completions",
+                            data=json.dumps(req_dict).encode(),
+                            headers=groq_headers,
+                        )
+                        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                            body = json.loads(resp.read().decode())
+                        choice = body["choices"][0]
+                        txt = (choice["message"].get("content") or "").strip()
+                        if txt:
+                            return txt
+                        return None
+                    except urllib.error.HTTPError as he:
+                        if he.code == 400 and "reasoning_effort" in req_dict:
+                            req_dict.pop("reasoning_effort", None)
+                            continue
+                        if he.code == 429 and attempt == 0:
+                            retry_hdr = he.headers.get("Retry-After") if he.headers else None
+                            try:
+                                wait_s = min(4.5, max(1.0, float(retry_hdr))) if retry_hdr else 2.5
+                            except Exception:
+                                wait_s = 2.5
+                            _time.sleep(wait_s)
+                            continue
+                        raise
+                return None
+
+            # 1. Try Groq multimodal vision model with 1 crisp peak keyframe (keeps TPM under burst limits)
+            vision_rate_limited = False
             if image_paths and vision_model:
                 try:
                     import cv2
@@ -255,45 +297,53 @@ class VLMVerifier:
                                 raw_bytes = f.read()
                         b64 = base64.b64encode(raw_bytes).decode("ascii")
                         content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-                    payload = json.dumps({
-                        "model": vision_model,
-                        "messages": [{"role": "user", "content": content}],
-                        "max_tokens": 300,
-                        "temperature": 0.2,
-                    }).encode()
-                    req = urllib.request.Request(
-                        "https://api.groq.com/openai/v1/chat/completions",
-                        data=payload,
-                        headers=groq_headers,
+                    text = _call_groq(
+                        vision_model,
+                        [{"role": "user", "content": content}],
+                        max_toks=600,
+                        timeout_s=20,
+                        use_low_reasoning=False,
                     )
-                    with urllib.request.urlopen(req, timeout=18) as resp:
-                        body = json.loads(resp.read().decode())
-                    text = body["choices"][0]["message"]["content"]
                     if text:
-                        return text.strip()
+                        return text
                 except Exception as e:
+                    if "429" in str(e):
+                        vision_rate_limited = True
                     print(f"[Groq Vision Warning ({vision_model})] {e}")
 
-            # 2. Fast Groq text reasoning fallback over full structured + pixel-appearance context
-            try:
-                payload = json.dumps({
-                    "model": text_model,
-                    "messages": [{"role": "user", "content": prompt_text}],
-                    "max_tokens": 260,
-                    "temperature": 0.2,
-                }).encode()
-                req = urllib.request.Request(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    data=payload,
-                    headers=groq_headers,
-                )
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    body = json.loads(resp.read().decode())
-                text = body["choices"][0]["message"]["content"]
-                if text:
-                    return text.strip()
-            except Exception as e:
-                print(f"[Groq Text Warning ({text_model})] {e}")
+            # Extract user question section with word-boundary matching to prevent blind text fallback from guessing clothes/visual details
+            import re as _re
+            q_section = prompt_text.split("User Question:")[-1].lower() if "User Question:" in prompt_text else prompt_text.lower()
+            is_appearance_query = bool(_re.search(
+                r"\b(cloth\w*|shirt\w*|jacket\w*|pant\w*|trouser\w*|wear\w*|dress\w*|color\w*|shoe\w*|hats?|caps?|hair|faces?|appearance|look like|holding|carrying|outfit\w*)\b",
+                q_section,
+            ))
+            if image_paths and is_appearance_query and not (os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "").strip()):
+                if vision_rate_limited:
+                    return "Groq Vision API temporarily hit a per-minute rate limit while inspecting the video frame for visual details. Please retry this visual detail question in a few seconds."
+                return "Unable to inspect the attached frame cleanly right now; visual details cannot be verified without the vision frame."
+
+            # 2. Fast Groq text reasoning fallback ONLY over verified telemetry (strictly no hallucinated clothing)
+            strict_text_prompt = (
+                prompt_text
+                + "\n\nCRITICAL: No video frame image is attached here. Answer ONLY using confirmed facts in [STRUCTURED TELEMETRY] (category, timestamps, people count, detected objects). NEVER guess or invent clothing, colors, hair, or unseen visual details."
+            )
+            fallback_candidates = [text_model]
+            if text_model != "openai/gpt-oss-20b" and "gpt-oss-20b" not in fallback_candidates:
+                fallback_candidates.append("openai/gpt-oss-20b")
+            for cand_model in fallback_candidates:
+                try:
+                    text = _call_groq(
+                        cand_model,
+                        [{"role": "user", "content": strict_text_prompt}],
+                        max_toks=1024,
+                        timeout_s=15,
+                        use_low_reasoning=True,
+                    )
+                    if text:
+                        return text
+                except Exception as e:
+                    print(f"[Groq Text Warning ({cand_model})] {e}")
 
         gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
         if gemini_key:

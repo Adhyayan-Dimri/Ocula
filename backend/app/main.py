@@ -599,6 +599,7 @@ async def upload_video(request: Request, file: UploadFile = File(...)):
         "media_type": "video",
         "video_id": current_video_id,
         "filename": playable_filename,
+        "was_transcoded": bool(playable_filename != safe_name),
         "video_url": f"{base_url}/api/media/videos/{playable_filename}",
         "relative_url": f"/{playable_filename}",
         "analysis": analysis,

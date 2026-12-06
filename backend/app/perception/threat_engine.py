@@ -338,9 +338,9 @@ class SurveillanceThreatEngine:
         duration_sec = total_frames / max(1.0, fps)
         vid_key = video_id or Path(video_path).stem
 
-        # Sample cleanly (~3 FPS capped at 16 in Cloud Lite; ~6 FPS locally) for responsive box tracking
+        # Sample smoothly (~4 FPS capped at 22 in Cloud Lite; ~6 FPS locally) for tight box tracking
         if CLOUD_LITE:
-            target_samples = min(16, max(8, int(duration_sec * 3.0)))
+            target_samples = min(22, max(10, int(duration_sec * 4.0)))
         else:
             target_samples = min(140, max(12, int(duration_sec * 6.0)))
         step = max(1, total_frames // max(1, target_samples))
@@ -534,7 +534,8 @@ class SurveillanceThreatEngine:
             cv2.imwrite(str(save_path), annotated)
 
         final_conf = peak_threat_conf if is_threat else 0.935
-        unique_people = local_tracker.get_unique_people_count()
+        sustained_hits = max(min_support, len(frame_tracks) // 5)
+        unique_people = local_tracker.get_unique_people_count(min_hits=sustained_hits)
         actor_boxes = [b for b in peak_detections if b.get("is_incident_actor")] or peak_detections
         best_bbox = []
         if actor_boxes:

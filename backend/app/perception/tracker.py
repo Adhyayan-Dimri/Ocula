@@ -9,6 +9,8 @@ class SimpleTracker:
     def __init__(self, max_lost=15, iou_threshold=0.3):
         self.next_id = 1
         self.tracks = {}  # id -> {bbox, centroid, lost, first_seen, last_seen, dwell_time, trajectory}
+        self.person_hits: Dict[int, int] = {}
+        self.peak_concurrent_people = 0
         self.max_lost = max_lost
         self.iou_threshold = iou_threshold
 
@@ -82,6 +84,9 @@ class SimpleTracker:
             ))
             assigned_det.add(d_idx)
             assigned_track.add(track_id)
+            t_cls_name = detections[d_idx].get("class_name", "person")
+            if t_cls_name == "person":
+                self.person_hits[track_id] = self.person_hits.get(track_id, 0) + 1
 
             active_tracked.append({
                 "track_id": track_id,
@@ -89,7 +94,7 @@ class SimpleTracker:
                 "y1": matched_box[1],
                 "x2": matched_box[2],
                 "y2": matched_box[3],
-                "class_name": detections[d_idx].get("class_name", "person"),
+                "class_name": t_cls_name,
                 "confidence": detections[d_idx].get("conf", 0.9),
                 "dwell_time": t_info["dwell_time"],
                 "foot_point": ((matched_box[0] + matched_box[2]) / 2, matched_box[3]),
@@ -107,9 +112,12 @@ class SimpleTracker:
                 new_id = self.next_id
                 self.next_id += 1
                 foot_point = ((box[0] + box[2]) / 2, box[3])
+                det_cls = det.get("class_name", "person")
+                if det_cls == "person":
+                    self.person_hits[new_id] = 1
                 self.tracks[new_id] = {
                     "bbox": box,
-                    "class_name": det.get("class_name", "person"),
+                    "class_name": det_cls,
                     "lost": 0,
                     "first_seen": timestamp,
                     "last_seen": timestamp,
@@ -122,12 +130,17 @@ class SimpleTracker:
                     "y1": box[1],
                     "x2": box[2],
                     "y2": box[3],
-                    "class_name": det.get("class_name", "person"),
+                    "class_name": det_cls,
                     "confidence": det.get("conf", 0.9),
                     "dwell_time": 0.0,
                     "foot_point": foot_point,
                     "trajectory": [foot_point]
                 })
+
+        # Track concurrent person count for accurate unique people reporting
+        cur_people = sum(1 for t in active_tracked if t.get("class_name", "person") == "person")
+        if cur_people > self.peak_concurrent_people:
+            self.peak_concurrent_people = cur_people
 
         # Remove dead tracks
         dead_ids = [tid for tid, info in self.tracks.items() if info["lost"] > self.max_lost]
@@ -136,5 +149,10 @@ class SimpleTracker:
 
         return active_tracked
 
-    def get_unique_people_count(self) -> int:
-        return self.next_id - 1
+    def get_unique_people_count(self, min_hits: int = 2) -> int:
+        confirmed = sum(1 for hits in self.person_hits.values() if hits >= max(1, int(min_hits)))
+        if confirmed > 0:
+            return max(confirmed, self.peak_concurrent_people)
+        if self.peak_concurrent_people > 0:
+            return self.peak_concurrent_people
+        return len(self.person_hits)

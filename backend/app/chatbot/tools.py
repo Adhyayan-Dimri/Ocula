@@ -163,7 +163,7 @@ def _filter_confirmed_rows(sub_rows: List[Dict[str, Any]]) -> List[Dict[str, Any
     if not sub_rows:
         return []
     n_total_ts = max(1, len({round(float(r.get("timestamp", 0.0)), 3) for r in sub_rows}))
-    min_frames = 3 if n_total_ts >= 8 else (2 if n_total_ts >= 4 else 1)
+    min_frames = max(3, n_total_ts // 5) if n_total_ts >= 15 else (3 if n_total_ts >= 8 else (2 if n_total_ts >= 4 else 1))
     ts_by_id = defaultdict(set)
     for r in sub_rows:
         ts_by_id[r.get("track_id")].add(round(float(r.get("timestamp", 0.0)), 3))
