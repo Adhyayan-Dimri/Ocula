@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: ocula-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install --no-cache-dir -r backend/requirements-render.txt
+    startCommand: python backend/run.py
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: OCULA_CLOUD_LITE
+        value: "1"
+      - key: YOLO_CONFIG_DIR
+        value: /tmp/Ultralytics
+      - key: HF_HUB_DISABLE_XET
+        value: "1"

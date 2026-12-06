@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import './App.css';
 import StitchDotCanvas from './components/StitchDotCanvas';
+import { API_BASE_URL, WS_BASE_URL, resolveMediaUrl } from './config';
 import { 
   Shield, 
   Video, 
@@ -102,7 +103,7 @@ export default function App() {
   });
 
   useEffect(() => {
-    fetch('http://localhost:8000/api/status')
+    fetch(`${API_BASE_URL}/api/status`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!data) return;
@@ -195,7 +196,7 @@ export default function App() {
     const token = authTokenRef.current;
     if (!token || !sess || !sess.id) return;
     const { videoTracks: _omitTracks, ...serializable } = sess;
-    fetch('http://localhost:8000/api/user/sessions', {
+    fetch(`${API_BASE_URL}/api/user/sessions`, {
       method: 'PUT',
       headers: {
         'Content-Type': 'application/json',
@@ -211,7 +212,7 @@ export default function App() {
     const token = authTokenRef.current;
     if (!token) return;
     let cancelled = false;
-    fetch('http://localhost:8000/api/auth/me', {
+    fetch(`${API_BASE_URL}/api/auth/me`, {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => (res.ok ? res.json() : null))
@@ -247,7 +248,7 @@ export default function App() {
       : { email: authForm.email, password: authForm.password };
 
     try {
-      const res = await fetch(`http://localhost:8000${endpoint}`, {
+      const res = await fetch(`${API_BASE_URL}${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(bodyPayload),
@@ -284,7 +285,7 @@ export default function App() {
   const handleLogout = async () => {
     const token = authTokenRef.current;
     if (token) {
-      fetch('http://localhost:8000/api/auth/logout', {
+      fetch(`${API_BASE_URL}/api/auth/logout`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
       }).catch(() => {});
@@ -391,7 +392,7 @@ export default function App() {
     sessionsRef.current = nextList;
     setSessionList(nextList);
     if (authTokenRef.current) {
-      fetch(`http://localhost:8000/api/user/sessions/${encodeURIComponent(sessionId)}`, {
+      fetch(`${API_BASE_URL}/api/user/sessions/${encodeURIComponent(sessionId)}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${authTokenRef.current}` },
       }).catch(() => {});
@@ -407,7 +408,7 @@ export default function App() {
   useEffect(() => {
     let ws;
     try {
-      ws = new WebSocket('ws://localhost:8000/ws/live');
+      ws = new WebSocket(`${WS_BASE_URL}/ws/live`);
       wsRef.current = ws;
 
       ws.onmessage = (e) => {
@@ -484,7 +485,7 @@ export default function App() {
     const vidStem = cleanName.replace(/\.[^/.]+$/, '');
     if (!vidStem) return;
     let cancelled = false;
-    fetch(`http://localhost:8000/api/tracks/${encodeURIComponent(vidStem)}`)
+    fetch(`${API_BASE_URL}/api/tracks/${encodeURIComponent(vidStem)}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (cancelled || !data || !Array.isArray(data.frames) || data.frames.length === 0) return;
@@ -688,7 +689,7 @@ export default function App() {
     formData.append("file", file);
 
     try {
-      const response = await fetch('http://localhost:8000/api/upload', {
+      const response = await fetch(`${API_BASE_URL}/api/upload`, {
         method: 'POST',
         body: formData
       });
@@ -707,9 +708,7 @@ export default function App() {
       if (result.analysis) {
         const ana = result.analysis;
         if (ana.annotated_image_url) {
-          patch.annotatedImg = ana.annotated_image_url.startsWith('http')
-            ? ana.annotated_image_url
-            : `http://localhost:8000${ana.annotated_image_url}`;
+          patch.annotatedImg = resolveMediaUrl(ana.annotated_image_url);
         }
 
         if (resolvedMediaType !== 'image' && (result.video_url || result.relative_url)) {
@@ -784,7 +783,7 @@ export default function App() {
     setShowLinkInput(false);
 
     try {
-      const res = await fetch('http://localhost:8000/api/stream/start', {
+      const res = await fetch(`${API_BASE_URL}/api/stream/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ source_type: 'url', url_or_path: pastedUrl })
@@ -837,7 +836,7 @@ export default function App() {
     setIsQuerying(true);
 
     try {
-      const res = await fetch('http://localhost:8000/api/chat', {
+      const res = await fetch(`${API_BASE_URL}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query: queryText, video_id: targetVideoId })
@@ -1557,7 +1556,7 @@ export default function App() {
                     )}
                     {mediaType === 'image' ? (
                       <img
-                        src={annotatedImg || videoSrc}
+                        src={resolveMediaUrl(annotatedImg || videoSrc)}
                         alt="Uploaded Surveillance Frame"
                         className="html5-video-player"
                         style={{ objectFit: 'contain', width: '100%', height: '100%' }}
@@ -1567,8 +1566,8 @@ export default function App() {
                         <video
                           ref={videoRef}
                           key={`${activeSessionId || 'home'}_${videoSrc}`}
-                          src={isWebcamActive ? undefined : videoSrc}
-                          poster={annotatedImg || undefined}
+                          src={isWebcamActive ? undefined : (videoSrc && (videoSrc.startsWith('/api/') || /^https?:\/\//i.test(videoSrc)) ? resolveMediaUrl(videoSrc) : videoSrc)}
+                          poster={annotatedImg ? resolveMediaUrl(annotatedImg) : undefined}
                           controls
                           autoPlay
                           loop
@@ -1698,12 +1697,12 @@ export default function App() {
                         <div style={{ whiteSpace: 'pre-line' }}>{m.text}</div>
                         {m.media_url && (
                           <div style={{ marginTop: '12px', borderRadius: '14px', overflow: 'hidden', border: '1px solid rgba(56, 189, 248, 0.4)' }}>
-                            <video src={m.media_url.startsWith('http') ? m.media_url : `http://localhost:8000${m.media_url}`} controls autoPlay loop muted style={{ width: '100%', display: 'block' }} />
+                            <video src={resolveMediaUrl(m.media_url)} controls autoPlay loop muted style={{ width: '100%', display: 'block' }} />
                           </div>
                         )}
                         {m.keyframe_url && (
                           <div style={{ marginTop: '12px', borderRadius: '14px', overflow: 'hidden', border: '1px solid rgba(56, 189, 248, 0.4)' }}>
-                            <img src={m.keyframe_url.startsWith('http') ? m.keyframe_url : `http://localhost:8000${m.keyframe_url}`} alt="Keyframe" style={{ width: '100%', display: 'block' }} />
+                            <img src={resolveMediaUrl(m.keyframe_url)} alt="Keyframe" style={{ width: '100%', display: 'block' }} />
                           </div>
                         )}
                       </div>
@@ -1764,14 +1763,14 @@ export default function App() {
                     <div>
                       <div style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: '600', marginBottom: '6px' }}>SOURCE FRAME (WIDE CCTV)</div>
                       <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px' }}>
-                        <video src={videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                        <video src={videoSrc && (videoSrc.startsWith('/api/') || /^https?:\/\//i.test(videoSrc)) ? resolveMediaUrl(videoSrc) : videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
                       </div>
                     </div>
 
                     <div>
                       <div style={{ fontSize: '0.78rem', color: '#38bdf8', fontWeight: '600', marginBottom: '6px' }}>KALMAN SMOOTHED ZOOM + CLAHE GRADE</div>
                       <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px', filter: 'contrast(1.4) brightness(1.1)' }}>
-                        <video src={videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scale(1.7)' }} />
+                        <video src={videoSrc && (videoSrc.startsWith('/api/') || /^https?:\/\//i.test(videoSrc)) ? resolveMediaUrl(videoSrc) : videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scale(1.7)' }} />
                       </div>
                     </div>
                   </div>

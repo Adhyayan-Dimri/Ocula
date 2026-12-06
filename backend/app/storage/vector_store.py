@@ -18,6 +18,9 @@ class LightweightEmbedding:
         self.dim = 384
         self.model = None
         self.has_real_model = False
+        if os.environ.get("OCULA_CLOUD_LITE", "0") == "1" or os.environ.get("OCULA_DISABLE_EMBEDDER", "0") == "1":
+            print("[RAG] Running in low-memory cloud mode (keyword + lightweight hash vectors).")
+            return
         try:
             from sentence_transformers import SentenceTransformer
             try:

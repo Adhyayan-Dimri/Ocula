@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Send, Bot, User, Sparkles, Flame, ZoomIn, FileText } from 'lucide-react';
+import { resolveMediaUrl } from '../config';
 
 export default function ChatDrawer({ onExecuteChat, messages, isTyping }) {
   const [inputText, setInputText] = useState('');
@@ -45,13 +46,13 @@ export default function ChatDrawer({ onExecuteChat, messages, isTyping }) {
 
             {msg.media_url && (
               <div style={{ marginTop: '10px', borderRadius: '8px', overflow: 'hidden', border: '1px solid rgba(0, 242, 254, 0.3)' }}>
-                <video src={msg.media_url.startsWith('http') ? msg.media_url : `http://localhost:8000${msg.media_url}`} controls autoPlay loop muted style={{ width: '100%', display: 'block' }} />
+                <video src={resolveMediaUrl(msg.media_url)} controls autoPlay loop muted style={{ width: '100%', display: 'block' }} />
               </div>
             )}
 
             {msg.keyframe_url && (
               <div style={{ marginTop: '10px', borderRadius: '8px', overflow: 'hidden', border: '1px solid rgba(255, 0, 85, 0.3)' }}>
-                <img src={msg.keyframe_url.startsWith('http') ? msg.keyframe_url : `http://localhost:8000${msg.keyframe_url}`} alt="Incident Keyframe" style={{ width: '100%', display: 'block' }} />
+                <img src={resolveMediaUrl(msg.keyframe_url)} alt="Incident Keyframe" style={{ width: '100%', display: 'block' }} />
               </div>
             )}
           </div>

@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, UploadFile, File, Form, Header, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, Request, UploadFile, File, Form, Header, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -232,13 +232,27 @@ def perception_pipeline_worker():
 def startup_event():
     init_db()
     vector_store.sync_from_sqlite(query_events_db(limit=100))
-    vlm_verifier.warm_up_async()
+    if os.environ.get("OCULA_CLOUD_LITE", "0") != "1":
+        vlm_verifier.warm_up_async()
     # Start GPU / Vision perception worker in background thread
     worker = threading.Thread(target=perception_pipeline_worker, daemon=True)
     worker.start()
 
+def _public_base_url(request: Request) -> str:
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip() or request.url.scheme
+    host = request.headers.get("x-forwarded-host", "").split(",")[0].strip() or request.headers.get("host", "")
+    if host:
+        return f"{proto}://{host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
 # API Endpoints
-@app.get("/api/status")
+@app.api_route("/", methods=["GET", "HEAD"])
+@app.api_route("/health", methods=["GET", "HEAD"])
+@app.api_route("/api/health", methods=["GET", "HEAD"])
+def health_check():
+    return {"status": "ok", "service": "ocula-backend"}
+
+@app.api_route("/api/status", methods=["GET", "HEAD"])
 def get_system_status():
     return {
         "status": "online",
@@ -375,8 +389,9 @@ def chat_query(req: ChatQueryRequest):
     return response
 
 @app.post("/api/upload")
-async def upload_video(file: UploadFile = File(...)):
+async def upload_video(request: Request, file: UploadFile = File(...)):
     global current_video_id, current_video_source, tracker
+    base_url = _public_base_url(request)
     stream_manager.stop()
     tracker = SimpleTracker()
     safe_name = re.sub(r'[#?&%\s]+', '_', file.filename or 'upload.bin')
@@ -444,7 +459,7 @@ async def upload_video(file: UploadFile = File(...)):
             "media_type": "image",
             "video_id": current_video_id,
             "filename": safe_name,
-            "image_url": f"http://localhost:8000{analysis['annotated_image_url']}",
+            "image_url": f"{base_url}{analysis['annotated_image_url']}",
             "relative_url": f"/{Path(analysis['annotated_image_url']).name}",
             "analysis": analysis,
             "message": f"Image analyzed with trained surveillance neural model: {analysis['label']} ({analysis['confidence']*100:.1f}%)"
@@ -535,7 +550,7 @@ async def upload_video(file: UploadFile = File(...)):
         "media_type": "video",
         "video_id": current_video_id,
         "filename": playable_filename,
-        "video_url": f"http://localhost:8000/api/media/videos/{playable_filename}",
+        "video_url": f"{base_url}/api/media/videos/{playable_filename}",
         "relative_url": f"/{playable_filename}",
         "analysis": analysis,
         "message": f"Video analyzed with trained surveillance neural model: {analysis['label']} ({analysis['confidence']*100:.1f}%)"

@@ -1,5 +1,6 @@
 import React from 'react';
 import { X, ZoomIn, ShieldCheck, Sparkles } from 'lucide-react';
+import { resolveMediaUrl } from '../config';
 
 export default function ZoomInspectorModal({ isOpen, onClose, event, videoSrc }) {
   if (!isOpen) return null;
@@ -36,7 +37,7 @@ export default function ZoomInspectorModal({ isOpen, onClose, event, videoSrc })
             <div className="video-card" style={{ aspectRatio: '16/9', overflow: 'hidden' }}>
               {event?.keyframe_path ? (
                 <img
-                  src={event.keyframe_path.startsWith('http') ? event.keyframe_path : `http://localhost:8000/api/media/keyframes/${event.keyframe_path.split('/').pop()}`}
+                  src={event.keyframe_path.startsWith('http') ? resolveMediaUrl(event.keyframe_path) : resolveMediaUrl(`/api/media/keyframes/${event.keyframe_path.split('/').pop()}`)}
                   alt="Incident Zoom Crop"
                   style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scale(1.4)' }}
                 />
