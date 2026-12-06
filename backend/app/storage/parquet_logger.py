@@ -22,6 +22,8 @@ class TrackLogger:
                 "y1": float(t["y1"]),
                 "x2": float(t["x2"]),
                 "y2": float(t["y2"]),
+                "fw": int(t.get("fw", 0)) if t.get("fw") else None,
+                "fh": int(t.get("fh", 0)) if t.get("fh") else None,
                 "class_name": t.get("class_name", "person"),
                 "confidence": float(t.get("confidence", 0.9)),
                 "anomaly_weight": float(t.get("anomaly_weight", 0.0)),

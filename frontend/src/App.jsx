@@ -27,7 +27,9 @@ import {
   User,
   LogOut,
   ArrowLeft,
-  RefreshCw
+  RefreshCw,
+  Maximize2,
+  Minimize2
 } from 'lucide-react';
 
 const DEFAULT_PRIMARY_SESSION = {
@@ -44,22 +46,13 @@ const DEFAULT_PRIMARY_SESSION = {
   videoMeta: { width: 640, height: 360 },
   events: [
     {
-      event_id: "evt_101",
-      category: "suspicious_activity",
-      t_start: 3.5,
-      t_end: 8.0,
-      confidence: 0.89,
-      severity: "medium",
-      summary: "Subject observed lingering inside the monitored perimeter boundary with prolonged dwell time."
-    },
-    {
-      event_id: "evt_102",
-      category: "person_down",
-      t_start: 11.2,
-      t_end: 18.0,
-      confidence: 0.94,
-      severity: "high",
-      summary: "Individual observed with sustained horizontal aspect ratio and zero locomotion on floor surface."
+      event_id: "evt_demo_surveillance",
+      category: "violence_fighting",
+      t_start: 0.0,
+      t_end: 5.1,
+      confidence: 0.95,
+      severity: "critical",
+      summary: "Physical confrontation detected across primary surveillance feed spanning 0.0s to 5.1s."
     }
   ],
   messages: [
@@ -124,6 +117,8 @@ export default function App() {
   const [liveTracks, setLiveTracks] = useState([]);
   const [showBBoxes, setShowBBoxes] = useState(true);
   const [claheGrade, setClaheGrade] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [liveCameraStatus, setLiveCameraStatus] = useState(null);
   const [cameraFacing, setCameraFacing] = useState('environment'); // 'environment' (rear) | 'user' (front)
 
   // Home Prompt States
@@ -157,6 +152,7 @@ export default function App() {
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
 
   // DOM Refs
+  const videoStageRef = useRef(null);
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const wsRef = useRef(null);
@@ -380,11 +376,78 @@ export default function App() {
     }
   };
 
+  const applyTelemetryPacket = (data) => {
+    if (!data || data.type !== 'TELEMETRY') return;
+    setTelemetry(prev => ({
+      ...prev,
+      fps: data.metrics?.fps || prev.fps,
+      latency_ms: data.metrics?.latency_ms || prev.latency_ms,
+      active_tracks: data.metrics?.active_tracks ?? prev.active_tracks,
+      unique_people: data.metrics?.unique_people ?? prev.unique_people,
+      dropped_frames: data.metrics?.dropped_frames ?? prev.dropped_frames
+    }));
+    if (data.analysis) {
+      setLiveCameraStatus(data.analysis);
+    }
+    if (Array.isArray(data.tracks)) {
+      const fw = data.frame_w || 640;
+      const fh = data.frame_h || 360;
+      setLiveTracks(
+        data.tracks.map((t) => {
+          const nbox = t.nbox || [
+            (t.box?.[0] || 0) / fw,
+            (t.box?.[1] || 0) / fh,
+            (t.box?.[2] || 0) / fw,
+            (t.box?.[3] || 0) / fh,
+          ];
+          return {
+            id: t.id,
+            nx1: nbox[0],
+            ny1: nbox[1],
+            nx2: nbox[2],
+            ny2: nbox[3],
+            class_name: t.class || t.class_name || 'person',
+            conf: t.conf ?? 0.9,
+            category: t.category || 'normal',
+            is_incident_actor: Boolean(t.is_incident_actor || (t.category && t.category !== 'normal')),
+            is_threat_obj: Boolean(t.is_threat_obj || ['pistol', 'knife', 'fire', 'smoke'].includes(t.class || t.class_name)),
+          };
+        })
+      );
+    }
+  };
+
   useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement || document.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
     return () => {
-      stopCameraStream();
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
     };
   }, []);
+
+  const toggleStageFullscreen = () => {
+    const stageEl = videoStageRef.current;
+    const vidEl = videoRef.current;
+    const fsActive = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    if (fsActive) {
+      if (document.exitFullscreen) document.exitFullscreen().catch(() => {});
+      else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      return;
+    }
+    if (stageEl?.requestFullscreen) {
+      stageEl.requestFullscreen().catch(() => {
+        vidEl?.webkitEnterFullscreen?.();
+      });
+    } else if (stageEl?.webkitRequestFullscreen) {
+      stageEl.webkitRequestFullscreen();
+    } else if (vidEl?.webkitEnterFullscreen) {
+      vidEl.webkitEnterFullscreen();
+    }
+  };
 
   const startNewAnalysis = () => {
     stopCameraStream();
@@ -428,6 +491,12 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    return () => {
+      stopCameraStream();
+    };
+  }, []);
+
   // WebSocket Live Stream Connection
   useEffect(() => {
     let ws;
@@ -439,40 +508,7 @@ export default function App() {
         try {
           const data = JSON.parse(e.data);
           if (data.type === 'TELEMETRY') {
-            setTelemetry(prev => ({
-              ...prev,
-              fps: data.metrics.fps || prev.fps,
-              latency_ms: data.metrics.latency_ms || prev.latency_ms,
-              active_tracks: data.metrics.active_tracks ?? prev.active_tracks,
-              unique_people: data.metrics.unique_people ?? prev.unique_people,
-              dropped_frames: data.metrics.dropped_frames ?? prev.dropped_frames
-            }));
-            if (Array.isArray(data.tracks)) {
-              const fw = data.frame_w || 640;
-              const fh = data.frame_h || 360;
-              setLiveTracks(
-                data.tracks.map((t) => {
-                  const nbox = t.nbox || [
-                    (t.box?.[0] || 0) / fw,
-                    (t.box?.[1] || 0) / fh,
-                    (t.box?.[2] || 0) / fw,
-                    (t.box?.[3] || 0) / fh,
-                  ];
-                  return {
-                    id: t.id,
-                    nx1: nbox[0],
-                    ny1: nbox[1],
-                    nx2: nbox[2],
-                    ny2: nbox[3],
-                    class_name: t.class || 'person',
-                    conf: t.conf ?? 0.9,
-                    category: t.category || 'normal',
-                    is_incident_actor: Boolean(t.is_incident_actor || (t.category && t.category !== 'normal')),
-                    is_threat_obj: ['pistol', 'knife', 'fire', 'smoke'].includes(t.class),
-                  };
-                })
-              );
-            }
+            applyTelemetryPacket(data);
           } else if (data.type === 'NEW_EVENT' || data.type === 'EVENT_TRIGGER') {
             const evt = data.event;
             if (evt && evt.video_id) {
@@ -512,13 +548,14 @@ export default function App() {
     let retryTimer = null;
 
     const loadTracks = (attempt = 0) => {
+      const retryDelays = [2500, 5000, 8000, 12000, 15000];
       fetch(`${API_BASE_URL}/api/tracks/${encodeURIComponent(vidStem)}`)
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           if (cancelled) return;
           if (!data || !Array.isArray(data.frames) || data.frames.length === 0) {
-            if (attempt < 2) {
-              retryTimer = setTimeout(() => loadTracks(attempt + 1), 4000);
+            if (attempt < retryDelays.length) {
+              retryTimer = setTimeout(() => loadTracks(attempt + 1), retryDelays[attempt]);
             }
             return;
           }
@@ -666,10 +703,10 @@ export default function App() {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, stageW, stageH);
 
-      if (showBBoxes && activeSession && videoEl) {
-        // Compute exact object-fit: contain rendered video sub-rectangle
-        const vw = videoEl.videoWidth || videoMeta.width || stageW;
-        const vh = videoEl.videoHeight || videoMeta.height || stageH;
+      if (showBBoxes && activeSession && videoEl && videoEl.readyState >= 1 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        // Compute exact object-fit: contain rendered video sub-rectangle inside stage
+        const vw = videoEl.videoWidth;
+        const vh = videoEl.videoHeight;
         const scale = Math.min(stageW / Math.max(1, vw), stageH / Math.max(1, vh));
         const drawW = vw * scale;
         const drawH = vh * scale;
@@ -719,35 +756,64 @@ export default function App() {
     return () => cancelAnimationFrame(animId);
   }, [showBBoxes, activeSession, videoTracks, liveTracks, videoMeta, isWebcamActive]);
 
-  // Live Mobile / Webcam Stream -> Push JPEG frames over WebSocket for real-time detections
+  // Live Mobile / Webcam Stream -> Sequential WS or HTTP frame inference for zero-lag detections
   useEffect(() => {
-    if (!isWebcamActive || !activeSessionId) return;
+    if (!isWebcamActive || !activeSessionId) {
+      setLiveCameraStatus(null);
+      return;
+    }
     if (!captureCanvasRef.current) {
       captureCanvasRef.current = document.createElement('canvas');
     }
 
-    const intervalId = setInterval(() => {
+    let cancelled = false;
+    let timerId = null;
+
+    const pumpFrame = async () => {
+      if (cancelled) return;
       const videoEl = videoRef.current;
-      const ws = wsRef.current;
-      if (!videoEl || !ws || ws.readyState !== WebSocket.OPEN) return;
-      if (videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return;
+      if (videoEl && videoEl.readyState >= 2 && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+        const targetW = Math.min(480, videoEl.videoWidth);
+        const targetH = Math.max(1, Math.round((targetW / videoEl.videoWidth) * videoEl.videoHeight));
+        const offscreen = captureCanvasRef.current;
+        offscreen.width = targetW;
+        offscreen.height = targetH;
+        offscreen.getContext('2d').drawImage(videoEl, 0, 0, targetW, targetH);
+        const jpegData = offscreen.toDataURL('image/jpeg', 0.7);
 
-      const targetW = Math.min(480, videoEl.videoWidth);
-      const targetH = Math.max(1, Math.round((targetW / videoEl.videoWidth) * videoEl.videoHeight));
-      const offscreen = captureCanvasRef.current;
-      offscreen.width = targetW;
-      offscreen.height = targetH;
-      const ctx = offscreen.getContext('2d');
-      ctx.drawImage(videoEl, 0, 0, targetW, targetH);
-      const jpegData = offscreen.toDataURL('image/jpeg', 0.65);
-      try {
-        ws.send(JSON.stringify({ type: 'CLIENT_FRAME', data: jpegData }));
-      } catch {
-        // Ignore transient WS send errors when stream closes
+        const ws = wsRef.current;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'CLIENT_FRAME', data: jpegData }));
+          } catch {
+            // Fall through on WS error
+          }
+        } else {
+          try {
+            const resp = await fetch(`${API_BASE_URL}/api/camera/frame`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ data: jpegData }),
+            });
+            if (!cancelled && resp.ok) {
+              const pkt = await resp.json();
+              applyTelemetryPacket(pkt);
+            }
+          } catch {
+            // Backend offline or waking up
+          }
+        }
       }
-    }, 500);
+      if (!cancelled) {
+        timerId = setTimeout(pumpFrame, 450);
+      }
+    };
 
-    return () => clearInterval(intervalId);
+    timerId = setTimeout(pumpFrame, 250);
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+    };
   }, [isWebcamActive, activeSessionId]);
 
   // Shared Upload & Neural Analysis helper (used by File Upload & Camera Snap & Analyze)
@@ -1752,9 +1818,14 @@ export default function App() {
                 <div className="floating-aurora-video-card">
                   <div className="ambient-aurora-glow"></div>
                   
-                  <div className="video-render-stage" style={{
+                  <div ref={videoStageRef} className="video-render-stage" style={{
                     filter: claheGrade ? 'contrast(1.35) brightness(1.1) saturate(1.2)' : 'none'
                   }}>
+                    {isWebcamActive && liveCameraStatus && (
+                      <div className={`stage-live-badge ${liveCameraStatus.is_threat ? 'threat' : ''}`}>
+                        <span>LIVE AI: {liveCameraStatus.label || liveCameraStatus.category} ({Math.round((liveCameraStatus.confidence || 0.85) * 100)}%)</span>
+                      </div>
+                    )}
                     {isUploading && (
                       <div className="video-upload-processing-overlay">
                         <div className="aurora-pulse-spinner"></div>
@@ -1864,6 +1935,15 @@ export default function App() {
                       onClick={() => setModalType('zoom')}
                     >
                       <ZoomIn size={14} color="#38bdf8" /> Zoom Inspector
+                    </button>
+
+                    <button
+                      className={`pill-action-btn ${isFullscreen ? 'active' : ''}`}
+                      onClick={toggleStageFullscreen}
+                      title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen with Detections'}
+                    >
+                      {isFullscreen ? <Minimize2 size={14} color="#38bdf8" /> : <Maximize2 size={14} color="#38bdf8" />}
+                      {isFullscreen ? ' Exit Fullscreen' : ' Fullscreen'}
                     </button>
                   </div>
                 </div>

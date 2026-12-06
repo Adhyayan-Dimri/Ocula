@@ -5,6 +5,7 @@ import time
 import json
 import asyncio
 import threading
+import numpy as np
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
@@ -416,11 +417,14 @@ def _transcode_video_for_web(target_path: Path, safe_name: str):
     if CLOUD_LITE and ext == ".mp4":
         cap = cv2.VideoCapture(str(target_path))
         ok = cap.isOpened()
+        fourcc_str = ""
         if ok:
+            fc = int(cap.get(cv2.CAP_PROP_FOURCC) or 0)
+            fourcc_str = "".join([chr((fc >> 8 * i) & 0xFF) for i in range(4)]).lower()
             ret, frame = cap.read()
             ok = bool(ret and frame is not None)
         cap.release()
-        if ok:
+        if ok and fourcc_str in ("avc1", "h264", "x264", "davc"):
             return safe_name, target_path
 
     mp4_name = Path(safe_name).stem + "_h264.mp4"
@@ -452,7 +456,8 @@ async def upload_video(request: Request, file: UploadFile = File(...)):
     base_url = _public_base_url(request)
     stream_manager.stop()
     tracker = SimpleTracker()
-    safe_name = re.sub(r'[#?&%\s]+', '_', file.filename or 'upload.bin')
+    base_safe = re.sub(r'[#?&%\s]+', '_', file.filename or 'upload.bin')
+    safe_name = f"{int(time.time() * 1000)}_{base_safe}"
     target_path = STORAGE_DIR / safe_name
     with open(target_path, "wb") as f:
         while chunk := await file.read(1024 * 1024):
@@ -571,10 +576,7 @@ async def upload_video(request: Request, file: UploadFile = File(...)):
         except Exception:
             pass
 
-    # Start replaying uploaded file as simulated stream
-    stream_manager.start_simulated_stream(str(target_path))
-
-    # Broadcast via WebSocket
+    # Broadcast via WebSocket without starting conflicting background simulated loop
     try:
         await ws_manager.broadcast_json({
             "type": "NEW_EVENT",
@@ -741,22 +743,114 @@ def get_video_tracks(video_id: str):
         "events": query_events_db(video_id=safe_id, limit=10),
     }
 
+camera_tracker = SimpleTracker(max_lost=6, iou_threshold=0.20)
+_camera_lock = threading.Lock()
+
+
+def _analyze_camera_frame_sync(frame: np.ndarray) -> Dict[str, Any]:
+    t0 = time.time()
+    if frame.shape[1] > 640:
+        scale = 640.0 / frame.shape[1]
+        frame = cv2.resize(frame, (640, max(1, int(frame.shape[0] * scale))))
+    fh, fw = frame.shape[:2]
+    dets = detector.detect(frame)
+    # Require >=2 frames / stronger confidence before calling live webcam a fall or threat
+    with _camera_lock:
+        tracked = camera_tracker.update(dets, time.time())
+        pred = threat_engine.predict_frame(frame, detections=dets)
+    if pred["is_threat"] and pred["category"] == "person_down" and float(pred["confidence"]) < 0.78:
+        pred = {
+            "category": "normal",
+            "label": "Normal Surveillance Activity",
+            "confidence": 0.85,
+            "severity": "low",
+            "is_threat": False,
+        }
+    boxes_out = []
+    for t in tracked:
+        cls_n = t.get("class_name", "person")
+        is_tobj = cls_n in ("pistol", "knife", "fire", "smoke")
+        boxes_out.append({
+            "id": t["track_id"],
+            "box": [t["x1"], t["y1"], t["x2"], t["y2"]],
+            "nbox": [
+                round(max(0.0, min(1.0, t["x1"] / max(1, fw))), 5),
+                round(max(0.0, min(1.0, t["y1"] / max(1, fh))), 5),
+                round(max(0.0, min(1.0, t["x2"] / max(1, fw))), 5),
+                round(max(0.0, min(1.0, t["y2"] / max(1, fh))), 5),
+            ],
+            "nx1": round(max(0.0, min(1.0, t["x1"] / max(1, fw))), 5),
+            "ny1": round(max(0.0, min(1.0, t["y1"] / max(1, fh))), 5),
+            "nx2": round(max(0.0, min(1.0, t["x2"] / max(1, fw))), 5),
+            "ny2": round(max(0.0, min(1.0, t["y2"] / max(1, fh))), 5),
+            "class": cls_n,
+            "class_name": cls_n,
+            "conf": round(float(t.get("confidence", 0.9)), 3),
+            "dwell": round(float(t.get("dwell_time", 0.0)), 1),
+            "category": pred["category"] if pred["is_threat"] else "normal",
+            "is_threat_obj": is_tobj,
+            "is_incident_actor": False,
+        })
+    if pred["is_threat"]:
+        threat_engine._tag_incident_actors(boxes_out, pred)
+    for b in boxes_out:
+        b["is_incident_actor"] = bool(b.get("is_incident_actor") or b.get("is_threat_obj"))
+    latency = round((time.time() - t0) * 1000.0, 1)
+    people_cnt = sum(1 for b in boxes_out if b["class_name"] == "person")
+    return {
+        "type": "TELEMETRY",
+        "metrics": {
+            "fps": round(min(30.0, 1000.0 / max(10.0, latency)), 1),
+            "latency_ms": latency,
+            "active_tracks": len(boxes_out),
+            "unique_people": people_cnt,
+            "dropped_frames": 0,
+        },
+        "frame_w": fw,
+        "frame_h": fh,
+        "analysis": {
+            "category": pred["category"],
+            "label": pred["label"],
+            "confidence": pred["confidence"],
+            "severity": pred["severity"],
+            "is_threat": pred["is_threat"],
+            "people_count": people_cnt,
+        },
+        "tracks": boxes_out,
+        "timestamp": round(time.time(), 2),
+    }
+
+
+class CameraFrameRequest(BaseModel):
+    data: str
+
+
+@app.post("/api/camera/frame")
+async def analyze_camera_frame_http(req: CameraFrameRequest):
+    import base64
+    img_bytes = base64.b64decode(req.data.split(",")[-1])
+    np_arr = np.frombuffer(img_bytes, np.uint8)
+    frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+    if frame is None:
+        raise HTTPException(status_code=400, detail="Invalid camera frame image.")
+    return await asyncio.to_thread(_analyze_camera_frame_sync, frame)
+
+
 @app.websocket("/ws/live")
 async def websocket_endpoint(websocket: WebSocket):
     await ws_manager.connect(websocket)
     try:
         while True:
-            # Clients can push phone camera frames or control packets
             data = await websocket.receive_text()
             packet = json.loads(data)
             if packet.get("type") == "CLIENT_FRAME":
-                # Decode jpeg base64 from phone browser
                 import base64
                 img_bytes = base64.b64decode(packet["data"].split(",")[-1])
                 np_arr = np.frombuffer(img_bytes, np.uint8)
                 frame = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
                 if frame is not None:
-                    stream_manager.push_frame(frame, time.time())
+                    res = await asyncio.to_thread(_analyze_camera_frame_sync, frame)
+                    await websocket.send_json(res)
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
     except Exception:

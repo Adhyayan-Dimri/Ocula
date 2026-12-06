@@ -2,6 +2,7 @@ import os
 os.environ.setdefault("YOLO_CONFIG_DIR", "/tmp/Ultralytics")
 
 from pathlib import Path
+import threading
 from typing import List, Dict, Any
 import cv2
 import numpy as np
@@ -20,6 +21,7 @@ class ObjectDetector:
         self.threat_model = None
         self._threat_mtime = 0.0
         self._model_initialized = False
+        self._lock = threading.Lock()
         if not CLOUD_LITE:
             self._init_model()
 
@@ -97,9 +99,10 @@ class ObjectDetector:
         frame_area = float(max(1, w * h))
         if self.yolo_model is not None:
             try:
-                imgsz = 640 if (not CLOUD_LITE or min(h, w) <= 280) else 448
+                imgsz = 640 if (not CLOUD_LITE or min(h, w) <= 280) else 416
                 yolo_kwargs = {"verbose": False, "conf": 0.22, "imgsz": imgsz, "rect": True, "classes": [0, 2, 3, 5, 7, 24, 26, 28]}
-                results = self.yolo_model(frame, **yolo_kwargs)
+                with self._lock:
+                    results = self.yolo_model(frame, **yolo_kwargs)
                 for r in results:
                     for box in r.boxes:
                         coords = box.xyxy[0].cpu().numpy()
@@ -123,7 +126,8 @@ class ObjectDetector:
         # 1. Custom threat objects: pistol, knife, fire, smoke (with strict confidence & geometry guardrails)
         if self.threat_model is not None:
             try:
-                t_results = self.threat_model(frame, verbose=False, conf=0.45)
+                with self._lock:
+                    t_results = self.threat_model(frame, verbose=False, conf=0.45)
                 min_conf_map = {"pistol": 0.55, "knife": 0.55, "fire": 0.48, "smoke": 0.48}
                 for r in t_results:
                     for box in r.boxes:

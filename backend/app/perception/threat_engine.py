@@ -321,9 +321,9 @@ class SurveillanceThreatEngine:
         duration_sec = total_frames / max(1.0, fps)
         vid_key = video_id or Path(video_path).stem
 
-        # Sample smoothly (~2.5 FPS on Cloud Lite; ~6 FPS locally) while keeping CPU load bounded
+        # Sample cleanly (~2 FPS on Cloud Lite; ~6 FPS locally) so Render CPU completes fast
         if CLOUD_LITE:
-            target_samples = min(18, max(8, int(duration_sec * 2.5)))
+            target_samples = min(14, max(6, int(duration_sec * 2.0)))
         else:
             target_samples = min(140, max(12, int(duration_sec * 6.0)))
         step = max(1, total_frames // max(1, target_samples))
