@@ -624,8 +624,8 @@ def get_video_tracks(video_id: str):
         current_video_id = safe_id
         current_video_source = str(candidate_video)
 
-    df = track_logger.get_tracks_dataframe(safe_id)
-    if df.empty and candidate_video is not None:
+    rows = track_logger.get_tracks_rows(safe_id)
+    if not rows and candidate_video is not None:
         track_logger.clear_video(safe_id)
         delete_events_for_video(safe_id)
         vector_store.delete_video(safe_id)
@@ -658,23 +658,35 @@ def get_video_tracks(video_id: str):
             "analysis": analysis,
         }
 
-    if df.empty:
+    if not rows:
         return {"video_id": safe_id, "frame_width": 640, "frame_height": 360, "frames": []}
 
     fw, fh = 640, 360
-    if candidate_video is not None:
+    if rows[0].get("fw") and rows[0].get("fh"):
+        fw = int(rows[0]["fw"])
+        fh = int(rows[0]["fh"])
+    elif candidate_video is not None:
         cap = cv2.VideoCapture(str(candidate_video))
         if cap.isOpened():
             fw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
             fh = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 360
             cap.release()
 
+    from collections import defaultdict
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[float(row.get("timestamp", 0.0))].append(row)
+
     frames = []
-    for ts, grp in df.groupby("timestamp", sort=True):
+    for ts in sorted(grouped.keys()):
         boxes = []
         frame_cat = "normal"
         frame_threat = False
-        for _, row in grp.iterrows():
+        rfw = fw
+        rfh = fh
+        for row in grouped[ts]:
+            rfw = int(row.get("fw") or fw)
+            rfh = int(row.get("fh") or fh)
             cat = str(row.get("category", "normal"))
             is_actor = float(row.get("anomaly_weight", 0.0)) > 0.0
             if is_actor and cat != "normal":
@@ -688,17 +700,17 @@ def get_video_tracks(video_id: str):
                 "y1": y1,
                 "x2": x2,
                 "y2": y2,
-                "nx1": round(max(0.0, min(1.0, x1 / max(1, fw))), 5),
-                "ny1": round(max(0.0, min(1.0, y1 / max(1, fh))), 5),
-                "nx2": round(max(0.0, min(1.0, x2 / max(1, fw))), 5),
-                "ny2": round(max(0.0, min(1.0, y2 / max(1, fh))), 5),
+                "nx1": round(max(0.0, min(1.0, x1 / max(1, rfw))), 5),
+                "ny1": round(max(0.0, min(1.0, y1 / max(1, rfh))), 5),
+                "nx2": round(max(0.0, min(1.0, x2 / max(1, rfw))), 5),
+                "ny2": round(max(0.0, min(1.0, y2 / max(1, rfh))), 5),
                 "class_name": cls_n,
                 "conf": float(row.get("confidence", 0.9)),
                 "category": cat,
                 "is_threat_obj": cls_n in ("pistol", "knife", "fire", "smoke"),
                 "is_incident_actor": is_actor,
             })
-        frames.append({"t": float(ts), "width": fw, "height": fh, "category": frame_cat, "is_threat": frame_threat, "boxes": boxes})
+        frames.append({"t": float(ts), "width": rfw, "height": rfh, "category": frame_cat, "is_threat": frame_threat, "boxes": boxes})
     return {"video_id": safe_id, "frame_width": fw, "frame_height": fh, "frames": frames}
 
 @app.websocket("/ws/live")

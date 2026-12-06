@@ -564,12 +564,13 @@ export default function App() {
       const distNext = Math.abs(nextFrame.t - curTime);
       const nearest = distPrev <= distNext ? prevFrame : nextFrame;
 
-      if (Math.min(distPrev, distNext) > 0.65) {
+      const maxGap = 1.5;
+      if (Math.min(distPrev, distNext) > maxGap) {
         return { boxes: [], frameCat: 'normal', frameIsThreat: false };
       }
 
       // Smooth linear interpolation between prevFrame and nextFrame for matching track IDs
-      if (prevFrame !== nextFrame && nextFrame.t > prevFrame.t && curTime >= prevFrame.t && curTime <= nextFrame.t && (nextFrame.t - prevFrame.t) <= 0.65) {
+      if (prevFrame !== nextFrame && nextFrame.t > prevFrame.t && curTime >= prevFrame.t && curTime <= nextFrame.t && (nextFrame.t - prevFrame.t) <= maxGap) {
         const alpha = (curTime - prevFrame.t) / (nextFrame.t - prevFrame.t);
         const nextById = new Map((nextFrame.boxes || []).map((b) => [b.id, b]));
         const interpolated = (prevFrame.boxes || []).map((b) => {
@@ -1960,14 +1961,14 @@ export default function App() {
                     <div>
                       <div style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: '600', marginBottom: '6px' }}>SOURCE FRAME (WIDE CCTV)</div>
                       <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px' }}>
-                        <video src={videoSrc && (videoSrc.startsWith('/api/') || /^https?:\/\//i.test(videoSrc)) ? resolveMediaUrl(videoSrc) : videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                        <video src={resolveMediaUrl(videoSrc || activeSession?.fallbackBlobUrl)} controls autoPlay loop muted playsInline style={{ width: '100%', height: '100%', objectFit: 'contain' }} />
                       </div>
                     </div>
 
                     <div>
                       <div style={{ fontSize: '0.78rem', color: '#38bdf8', fontWeight: '600', marginBottom: '6px' }}>KALMAN SMOOTHED ZOOM + CLAHE GRADE</div>
                       <div style={{ background: '#000', aspectRatio: '16/9', overflow: 'hidden', borderRadius: '14px', filter: 'contrast(1.4) brightness(1.1)' }}>
-                        <video src={videoSrc && (videoSrc.startsWith('/api/') || /^https?:\/\//i.test(videoSrc)) ? resolveMediaUrl(videoSrc) : videoSrc} controls autoPlay loop muted style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scale(1.7)' }} />
+                        <video src={resolveMediaUrl(videoSrc || activeSession?.fallbackBlobUrl)} controls autoPlay loop muted playsInline style={{ width: '100%', height: '100%', objectFit: 'cover', transform: 'scale(1.7)' }} />
                       </div>
                     </div>
                   </div>

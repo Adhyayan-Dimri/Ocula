@@ -23,5 +23,9 @@ export function resolveMediaUrl(pathOrUrl) {
   if (/^https?:\/\//i.test(pathOrUrl)) {
     return pathOrUrl;
   }
-  return `${API_BASE_URL}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+  // Only route backend API / WebSocket paths to API_BASE_URL; keep static public assets like /demo_surveillance.mp4 local
+  if (pathOrUrl.startsWith('/api/') || pathOrUrl.startsWith('/ws/')) {
+    return `${API_BASE_URL}${pathOrUrl}`;
+  }
+  return pathOrUrl.startsWith('/') ? pathOrUrl : `/${pathOrUrl}`;
 }

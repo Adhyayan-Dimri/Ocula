@@ -102,7 +102,7 @@ class SurveillanceThreatEngine:
 
     def predict_frame(self, frame_bgr: np.ndarray, detections: List[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Classifies a single BGR frame and fuses spatial threat_yolo detections."""
-        if not CLOUD_LITE:
+        if self.model is None or not CLOUD_LITE:
             self._load_model()
         if self.model is None or frame_bgr is None or frame_bgr.size == 0:
             res = {
@@ -127,6 +127,12 @@ class SurveillanceThreatEngine:
                 conf = float(probs[pred_idx])
                 labels = self.metadata.get("taxonomy_labels", {})
                 severities = self.metadata.get("severities", {})
+                normal_idx = self.classes.index("normal") if "normal" in self.classes else -1
+                normal_prob = float(probs[normal_idx]) if normal_idx >= 0 else 0.0
+                # Suppress ambiguous low-confidence non-normal guesses that close-set softmax produces on everyday scenes
+                if pred_class != "normal" and (conf < 0.58 or (conf - normal_prob) < 0.14):
+                    pred_class = "normal"
+                    conf = max(0.58, normal_prob)
                 res = {
                     "category": pred_class,
                     "label": labels.get(pred_class, pred_class.replace("_", " ").title()),
@@ -164,13 +170,14 @@ class SurveillanceThreatEngine:
                     res["severity"] = severities.get(mapped_cat, "critical" if mapped_cat == "weaponized" else "high")
                     res["is_threat"] = True
 
-            # Geometric person-down check when a person bounding box is distinctly horizontal
+            # Geometric person-down check when a full-body person box lies horizontally near floor plane
             if not res["is_threat"]:
                 people = [d for d in detections if d.get("class_name") == "person"]
                 for p in people:
                     pw = p["x2"] - p["x1"]
                     ph = p["y2"] - p["y1"]
-                    if ph > 0 and (pw / ph) >= 1.35 and p["conf"] >= 0.45:
+                    area_frac = (p.get("nx2", 0.0) - p.get("nx1", 0.0)) * (p.get("ny2", 0.0) - p.get("ny1", 0.0))
+                    if ph > 0 and (pw / ph) >= 1.45 and p.get("ny2", 0.0) >= 0.45 and area_frac >= 0.025 and p["conf"] >= 0.48:
                         res["category"] = "person_down"
                         res["label"] = "Person Down / Fall Incident"
                         res["confidence"] = round(max(0.75, p["conf"]), 4)
@@ -314,9 +321,9 @@ class SurveillanceThreatEngine:
         duration_sec = total_frames / max(1.0, fps)
         vid_key = video_id or Path(video_path).stem
 
-        # Sample densely on local hardware; stay fast & memory-bounded in cloud lite mode
+        # Sample densely on local hardware; stay accurate & memory-bounded in cloud lite mode
         if CLOUD_LITE:
-            target_samples = min(24, max(8, int(duration_sec * 2.0)))
+            target_samples = min(32, max(12, int(duration_sec * 3.0)))
         else:
             target_samples = min(140, max(12, int(duration_sec * 6.0)))
         step = max(1, total_frames // max(1, target_samples))
@@ -335,10 +342,12 @@ class SurveillanceThreatEngine:
         frame_idx = 0
         sample_idx = 0
         while frame_idx < total_frames:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
             ret, frame = cap.read()
             if not ret or frame is None:
                 break
+
+            pos_msec = cap.get(cv2.CAP_PROP_POS_MSEC)
+            cur_time = round(pos_msec / 1000.0, 3) if (pos_msec and pos_msec > 0) or frame_idx == 0 else round(frame_idx / fps, 3)
 
             if CLOUD_LITE and frame.shape[1] > 640:
                 scale = 640.0 / frame.shape[1]
@@ -346,7 +355,6 @@ class SurveillanceThreatEngine:
 
             fh, fw = frame.shape[:2]
             width, height = fw, fh
-            cur_time = round(frame_idx / fps, 3)
 
             dets = detector.detect(frame)
             tracked = local_tracker.update(dets, cur_time)
@@ -401,6 +409,10 @@ class SurveillanceThreatEngine:
                 peak_threat_frame = frame.copy()
                 peak_detections = boxes_out
 
+            # Advance sequentially via grab() instead of cap.set() to prevent H.264/VFR timestamp drift
+            for _ in range(step - 1):
+                if not cap.grab():
+                    break
             frame_idx += step
             sample_idx += 1
 
@@ -420,8 +432,27 @@ class SurveillanceThreatEngine:
             for cn in seen_in_frame:
                 obj_frame_counts[cn] = obj_frame_counts.get(cn, 0) + 1
 
-        is_threat = len(threat_timestamps) > 0
-        top_category = peak_threat_category if is_threat else "normal"
+        # Consensus-based video classification (prevent single noisy frame outliers from flagging normal clips)
+        cat_scores: Dict[str, float] = {}
+        cat_counts: Dict[str, int] = {}
+        threat_preds = [p for p in timeline if p.get("is_threat")]
+        for p in threat_preds:
+            c = p["category"]
+            cat_scores[c] = cat_scores.get(c, 0.0) + float(p.get("confidence", 0.5))
+            cat_counts[c] = cat_counts.get(c, 0) + 1
+
+        min_support = 2 if len(frame_tracks) >= 6 else 1
+        has_strong_peak = any(float(p.get("confidence", 0.0)) >= 0.85 for p in threat_preds)
+        has_valid_obj = any(cnt >= 2 or obj_max_conf.get(cn, 0.0) >= 0.75 for cn, cnt in obj_frame_counts.items())
+        is_threat = len(threat_preds) >= min_support or has_strong_peak or has_valid_obj
+
+        if is_threat and cat_scores:
+            top_category = max(cat_scores.keys(), key=lambda c: cat_scores[c])
+            matching_confs = [float(p.get("confidence", 0.7)) for p in threat_preds if p["category"] == top_category]
+            peak_threat_conf = max(matching_confs) if matching_confs else peak_threat_conf
+        else:
+            is_threat = False
+            top_category = "normal"
         valid_threat_objs = set()
         for cn, cnt in obj_frame_counts.items():
             mc = obj_max_conf.get(cn, 0.0)
@@ -448,6 +479,8 @@ class SurveillanceThreatEngine:
                     "y1": b["y1"],
                     "x2": b["x2"],
                     "y2": b["y2"],
+                    "fw": ft["width"],
+                    "fh": ft["height"],
                     "class_name": b["class_name"],
                     "confidence": b["conf"],
                     "anomaly_weight": ft["confidence"] if b.get("is_incident_actor") else 0.0,

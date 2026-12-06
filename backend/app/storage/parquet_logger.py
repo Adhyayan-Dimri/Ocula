@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from typing import List, Dict, Any
@@ -29,29 +30,47 @@ class TrackLogger:
 
     def clear_video(self, video_id: str):
         self.buffer = [r for r in self.buffer if r.get("video_id") != video_id]
-        parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
-        if parquet_path.exists():
-            parquet_path.unlink()
+        for suffix in ("_tracks.parquet", "_tracks.json"):
+            p = PARQUET_DIR / f"{video_id}{suffix}"
+            if p.exists():
+                p.unlink()
 
     def flush(self, video_id: str):
-        if CLOUD_LITE:
-            return None
-        import pandas as pd
         rows = [r for r in self.buffer if r.get("video_id") == video_id]
         self.buffer = [r for r in self.buffer if r.get("video_id") != video_id]
         if not rows:
             return None
+        if CLOUD_LITE:
+            json_path = PARQUET_DIR / f"{video_id}_tracks.json"
+            with open(json_path, "w") as f:
+                json.dump(rows, f)
+            return str(json_path)
+        import pandas as pd
         df = pd.DataFrame(rows)
         parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
         df.to_parquet(str(parquet_path), index=False)
         return str(parquet_path)
+
+    def get_tracks_rows(self, video_id: str) -> List[Dict[str, Any]]:
+        json_path = PARQUET_DIR / f"{video_id}_tracks.json"
+        if json_path.exists():
+            try:
+                with open(json_path, "r") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        if not CLOUD_LITE:
+            parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
+            if parquet_path.exists():
+                import pandas as pd
+                return pd.read_parquet(str(parquet_path)).to_dict("records")
+        return [r for r in self.buffer if r.get("video_id") == video_id]
 
     def get_tracks_dataframe(self, video_id: str):
         import pandas as pd
         parquet_path = PARQUET_DIR / f"{video_id}_tracks.parquet"
         if parquet_path.exists():
             return pd.read_parquet(str(parquet_path))
-        # If still in buffer
         if self.buffer:
             df = pd.DataFrame(self.buffer)
             return df[df["video_id"] == video_id]
